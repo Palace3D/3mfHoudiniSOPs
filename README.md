@@ -290,7 +290,7 @@ did in the viewport. Texture images are not changed either way.
 
 **Exporter version.** `Save3mf` records the version of what it
 writes in each file's `Application` metadata. The current `Save3mf`
-writes `Houdini 3MF Export 3.2`. This number changes only when the
+writes `Houdini 3MF Export 3.3`. This number changes only when the
 contents of the files `Save3mf` writes change, so it is separate from
 the release number of the package: a release that only fixes other
 things keeps the same exporter version.
@@ -391,7 +391,9 @@ way and saved back keeps its instances and assemblies.
 **Writing.** By default `Save3mf` writes the whole input as a single
 3mf object. Turn on **Split into Objects** to write one object per
 value of a primitive attribute (by default `object_id`), each named by
-its `mesh_name` attribute when there is one. Copies of one object
+its `mesh_name` attribute when there is one. (The **Mesh Name**
+parameter is empty by default; a name typed into it is given to every
+object instead.) Copies of one object
 placed several times in a file share an `object_id`, so they're saved
 back as a single object holding all the copies; split on
 `build_object_id` instead to keep parts built from components

@@ -1281,6 +1281,9 @@ SOP_Read3mf::clearData() {
     this->importedApplication.clear();
     this->importedCopyright.clear();
     this->importedModificationDate.clear();
+    this->importedLicenseTerms.clear();
+    this->importedRating.clear();
+    this->importedCreationDate.clear();
 
     LOG_DEBUG(this->debug, "Exiting clearData");
 
@@ -3048,6 +3051,12 @@ SOP_Read3mf::parseModel(std::string the_model) {
 		    this->importedCopyright = meta_value;
     		} else if (meta_name == "ModificationDate") {
         	    this->importedModificationDate = meta_value;
+    		} else if (meta_name == "LicenseTerms") {
+        	    this->importedLicenseTerms = meta_value;
+    		} else if (meta_name == "Rating") {
+        	    this->importedRating = meta_value;
+    		} else if (meta_name == "CreationDate") {
+        	    this->importedCreationDate = meta_value;
     		} else {
 		    LOG_DEBUG(true, "We do not yet capture metadata of type " << meta_name);
 		}
@@ -3195,6 +3204,9 @@ SOP_Read3mf::parseModel(std::string the_model) {
     GA_RWHandleS(this->gdp->addStringTuple(GA_ATTRIB_DETAIL, "in_application", 1)).set(GA_Offset(0), this->	importedApplication);
     GA_RWHandleS(this->gdp->addStringTuple(GA_ATTRIB_DETAIL, "in_copyright", 1)).set(GA_Offset(0), this->	importedCopyright);
     GA_RWHandleS(this->gdp->addStringTuple(GA_ATTRIB_DETAIL, "in_modificationdate", 1)).set(GA_Offset(0), 	this->importedModificationDate);
+    GA_RWHandleS(this->gdp->addStringTuple(GA_ATTRIB_DETAIL, "in_licenseterms", 1)).set(GA_Offset(0), this->importedLicenseTerms);
+    GA_RWHandleS(this->gdp->addStringTuple(GA_ATTRIB_DETAIL, "in_rating", 1)).set(GA_Offset(0), this->importedRating);
+    GA_RWHandleS(this->gdp->addStringTuple(GA_ATTRIB_DETAIL, "in_creationdate", 1)).set(GA_Offset(0), this->importedCreationDate);
 
     printMap(vertexDict, "vertexDict", this->debug);
     printObjectMap(objectDict, "objectDict", this->debug);

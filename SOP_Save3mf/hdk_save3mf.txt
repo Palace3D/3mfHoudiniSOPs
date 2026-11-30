@@ -28,11 +28,13 @@ Problems stop the save with an error on the node; warnings from the
 last save stay on the node until the next one.
 
 TIP:
-    You can drive the File Name, Title, Description, and Designer
-    from upstream data instead of typing them in by hand. Add a
-    Detail Wrangle before this node and set the string detail
-    attributes `out_filename`, `out_title`, `out_description`, and
-    `out_designer` to whatever your setup computes. This lets you
+    You can drive the File Name and the metadata fields (Title,
+    Description, Designer, Copyright, License Terms, Rating, and
+    Creation Date) from upstream data instead of typing them in by
+    hand. Add a Detail Wrangle before this node and set the string
+    detail attributes `out_filename`, `out_title`, `out_description`,
+    `out_designer`, `out_copyright`, `out_licenseterms`, `out_rating`,
+    and `out_creationdate` to whatever your setup computes. This lets you
     compute the strings directly in VEX from the geometry's own
     attributes and content, rather than having to reference that data
     back through a parameter expression.
@@ -44,19 +46,22 @@ TIP:
     and Title have default values, so clear them to use the
     attributes.
 
-    These mirror the `in_title`, `in_description`, and `in_designer`
-    detail attributes that [Node:sop/hdk_read3mf] sets from a file's
-    metadata. To keep a file's metadata when you read it and save it
-    back, copy them across in a Detail Wrangle, for example
-    `s@out_title = s@in_title;`.
+    These mirror the `in_title`, `in_description`, `in_designer`,
+    `in_copyright`, `in_licenseterms`, `in_rating`, and
+    `in_creationdate` detail attributes that [Node:sop/hdk_read3mf]
+    sets from a file's metadata. To keep a file's metadata when you
+    read it and save it back, copy them across in a Detail Wrangle,
+    for example `s@out_title = s@in_title;`.
 
     Mesh names work the same way, except that a file can hold several
     objects with different names, so they come from the `mesh_name`
     primitive attribute instead of a detail attribute. That's the
     attribute [Node:sop/hdk_read3mf] writes, so names come through a
-    read and save unchanged once Mesh Name is cleared. (Save3mf 3.1
-    and earlier read an `out_mesh` detail attribute instead; it is no
-    longer used. Set `s@mesh_name` in a Primitive Wrangle instead.)
+    read and save unchanged. The __Mesh Name__ parameter is empty by
+    default; type a name into it only to give every object that name.
+    (Save3mf 3.1 and earlier read an `out_mesh` detail attribute
+    instead; it is no longer used. Set `s@mesh_name` in a Primitive
+    Wrangle instead.)
 
 == Limitations ==
 
@@ -132,15 +137,44 @@ Debug Files:
     final `.3mf`) in your temp folder for inspection, instead of
     cleaning them up after the save.
 
-Mesh Name:
+File Name:
+    #id: filename
+    Path to the 3mf file to write. The default, `$HIP/my-model.3mf`,
+    writes it next to the hip file. A `.3mf` extension is added
+    automatically if not already present. Overridden by the
+    `out_filename` detail attribute if this is left blank — see the
+    tip above.
+
+    NOTE:
+        In earlier versions the default was `my-model.3mf`, with no
+        folder, so the file went to Houdini's current folder. Nodes
+        that were left at that default now write next to the hip file
+        instead.
+
+Mesh Name (optional):
     #id: mesh
-    Name given to the mesh inside the 3mf file. If this isn't empty
-    it names every object, and any `mesh_name` primitive attribute is
-    ignored, with a warning. Clear it to use `mesh_name` instead — see
-    the tip above. With __Split into Objects__ off, all the primitives
-    become one object, which can have only one name: if they carry
-    several different `mesh_name` values, the first is used, with a
-    warning.
+    Optional name for the objects inside the 3mf file. Empty by
+    default.
+
+    * Empty: each object is named by the `mesh_name` primitive
+      attribute, which [Node:sop/hdk_read3mf] writes (see the tip
+      above). An object without one is written with no name: the
+      file leaves out its `name` attribute rather than writing an
+      empty one, since the 3mf Core Specification makes object names
+      optional.
+    * Set: every object gets this name, and any `mesh_name` attribute
+      is ignored, with a warning. This is handy for a model written as
+      a single object.
+
+    With __Split into Objects__ off, all the primitives become one
+    object, which can have only one name: if they carry several
+    different `mesh_name` values, the first is used, with a warning.
+
+    NOTE:
+        In earlier versions Mesh Name defaulted to `my-mesh`, so every
+        object was named that unless the field was cleared. Nodes that
+        were left at that default now use `mesh_name` instead. A node
+        where `my-mesh` was typed in by hand keeps it.
 
 Split into Objects:
     #id: splitObjects
@@ -158,10 +192,10 @@ Split into Objects:
     `mesh_name` attribute of its first primitive
     ([Node:sop/hdk_read3mf] sets it).
 
-    So to keep the names of objects read with [Node:sop/hdk_read3mf],
-    clear Mesh Name. To give each object a name of your own, clear
-    Mesh Name and set `mesh_name` in a Primitive Wrangle before this
-    node, for example
+    So objects read with [Node:sop/hdk_read3mf] keep their names as
+    long as Mesh Name is left empty (the default). To give each object
+    a name of your own, leave Mesh Name empty and set `mesh_name` in a
+    Primitive Wrangle before this node, for example
     `s@mesh_name = sprintf("fluffy_%d", i@object_id);`.
 
     With an integer attribute, its values become the objects' ids in
@@ -202,13 +236,6 @@ Object Attribute:
     automatically. Without the attribute, objects are also numbered
     automatically.
 
-File Name:
-    #id: filename
-    Path to the 3mf file to write. A `.3mf` extension is added
-    automatically if not already present. Overridden by the
-    `out_filename` detail attribute if this is left blank — see the
-    tip above.
-
 Title (optional):
     #id: title
     Optional title written into the 3mf file's metadata header.
@@ -226,6 +253,39 @@ Designer (optional):
     Optional designer name written into the 3mf file's metadata
     header. Overridden by the `out_designer` detail attribute if
     this is left blank — see the tip above.
+
+Copyright (optional):
+    #id: copyright
+    Optional copyright notice written into the 3mf file's metadata
+    header, for example `(c) 2026 Palace3D`. Overridden by the
+    `out_copyright` detail attribute if this is left blank — see the
+    tip above.
+
+License Terms (optional):
+    #id: licenseterms
+    Optional license terms written into the 3mf file's metadata
+    header: a license name such as `CC BY-NC 4.0`, or the terms under
+    which the model may be printed or shared. Overridden by the
+    `out_licenseterms` detail attribute if this is left blank — see
+    the tip above.
+
+Rating (optional):
+    #id: rating
+    Optional rating written into the 3mf file's metadata header. The
+    3mf Core Specification doesn't say what form a rating takes, so
+    any text can go here. Overridden by the `out_rating` detail
+    attribute if this is left blank — see the tip above.
+
+Creation Date (optional):
+    #id: creationdate
+    Optional date the model was first created, written into the 3mf
+    file's metadata header, for example `2026-11-29`. Any text can go
+    here. Overridden by the `out_creationdate` detail attribute if
+    this is left blank — see the tip above. The file's modification
+    date is always written, as the local time of the save in the ISO
+    8601 form `2026-11-29T17:14:05-08:00`, so it needs no parameter.
+    To carry a file's original creation date through a read and save,
+    use `s@out_creationdate = s@in_creationdate;`.
 
 Write Packed Primitives as Instances:
     #id: allowPacked

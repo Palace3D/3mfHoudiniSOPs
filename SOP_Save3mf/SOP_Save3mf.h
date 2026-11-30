@@ -120,15 +120,16 @@ private:
     std::string         TRANSFORM_TRIVIAL = "1 0 0 0 1 0 0 0 1 0 0 0";
     // Where to start the counter for resourceId
     static constexpr int    INITIAL_ID = 4;
-    // A default name for the mesh for inside the 3mf model.model file header
-    static constexpr const char*    MESH_NAME_DEFAULT = "houdini_mesh";
     // Version of this exporter, written into the 3mf file's Application metadata.
     // 3.0: original
     // 3.1: colors are written as sRGB if the "Convert sRGB" toggle is on (and it is by default)
     // 3.2: optionally several objects, split by a primitive attribute ("Split into Objects"); object ids come
     //      from that attribute; mesh names come from the mesh_name primitive attribute instead of the out_mesh
     //      detail attribute; optionally packed primitives as instances ("Write Packed Primitives as Instances")
-    static constexpr const char*    EXPORTER_VERSION = "3.2";
+    // 3.3: Copyright, LicenseTerms, Rating and CreationDate metadata (parameters or out_* detail attributes);
+    //      ModificationDate in ISO 8601 form (e.g. 2026-11-29T17:14:05-08:00); objects without a name get no
+    //      name attribute; Mesh Name and File Name defaults changed (empty, and $HIP/my-model.3mf)
+    static constexpr const char*    EXPORTER_VERSION = "3.3";
     // Color for default object-level property, unless discovered otherwise
     static constexpr std::array<int, 3>    DEFAULT_COLOR = {0xff, 0xff, 0xff};
 
@@ -141,6 +142,10 @@ private:
     void                TITLE(std::string& my_title, fpreal t)   { UT_StringHolder result; evalString(result, "title", 0, t); my_title = result.toStdString(); return;}
     void                DESCRIPTION(std::string& my_description, fpreal t) { UT_StringHolder result; evalString(result, "description", 0, t); my_description = result.toStdString(); return;}
     void                DESIGNER(std::string& my_designer, fpreal t)    { UT_StringHolder result; evalString(result, "designer", 0, t); my_designer = result.toStdString(); return;}
+    void                COPYRIGHT(std::string& my_copyright, fpreal t)  { UT_StringHolder result; evalString(result, "copyright", 0, t); my_copyright = result.toStdString(); return;}
+    void                LICENSETERMS(std::string& my_terms, fpreal t)   { UT_StringHolder result; evalString(result, "licenseterms", 0, t); my_terms = result.toStdString(); return;}
+    void                RATING(std::string& my_rating, fpreal t)        { UT_StringHolder result; evalString(result, "rating", 0, t); my_rating = result.toStdString(); return;}
+    void                CREATIONDATE(std::string& my_date, fpreal t)    { UT_StringHolder result; evalString(result, "creationdate", 0, t); my_date = result.toStdString(); return;}
     bool                DEBUG(fpreal t) { return evalInt("debug", 0, t); }
     bool                TIMER(fpreal t) { return evalInt("timer", 0, t); }
     bool                DEBUGFILES(fpreal t) { return evalInt("debugfiles", 0, t); }
@@ -158,6 +163,10 @@ private:
     std::string         title;
     std::string         description;
     std::string         designer;
+    std::string         copyright;
+    std::string         licenseterms;
+    std::string         rating;
+    std::string         creationdate;
     bool                splitObjects = false;
     std::string         objectAttrib;
     bool                allowPacked = false;

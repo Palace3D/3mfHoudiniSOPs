@@ -34,13 +34,24 @@ Detail attributes, one value per file, read from the 3mf's
 - `in_title`
 - `in_description`
 - `in_designer`
+- `in_copyright`
+- `in_licenseterms`
+- `in_rating`
+- `in_creationdate`
 - `in_application`
 - `in_modificationdate`
 
-These mirror the `out_title`, `out_description`, and `out_designer`
-detail attributes that [Node:sop/hdk_save3mf] uses. `in_application`
+Each is empty if the file doesn't have that metadata. The first seven
+mirror the `out_title`, `out_description`, `out_designer`,
+`out_copyright`, `out_licenseterms`, `out_rating`, and
+`out_creationdate` detail attributes that [Node:sop/hdk_save3mf] uses,
+so a Detail Wrangle such as `s@out_copyright = s@in_copyright;`
+carries a file's metadata through a read and save. `in_application`
 and `in_modificationdate` have no `out_*` counterpart, since
 Save3mf sets those itself and doesn't allow overriding them.
+The dates are text, exactly as the file has them; the 3mf
+specification doesn't fix a format, so other applications' dates
+may look different from Save3mf's.
 
 Primitive attributes, tagging every primitive with which 3mf
 `<object>` it came from:

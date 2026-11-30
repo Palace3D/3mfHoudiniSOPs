@@ -16,7 +16,7 @@ rem  Usage:  packaging\test_package.bat [22.0, 21.0 or 20.5]     default 22.0
 rem ===========================================================================
 
 rem ---- Settings for this machine (same paths as build_release.bat) ----------
-set "HOUDINI_22_0=C:\Program Files\Side Effects Software\Houdini 22.0.429"
+set "HOUDINI_22_0=C:\Program Files\Side Effects Software\Houdini 22.0.508"
 set "HOUDINI_21_0=C:\Program Files\Side Effects Software\Houdini 21.0.792"
 set "HOUDINI_20_5=C:\Program Files\Side Effects Software\Houdini 20.5.684"
 set "TESTROOT=C:\houdini-package-test"

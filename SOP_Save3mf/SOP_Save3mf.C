@@ -112,7 +112,7 @@ static PRM_Name names[] = {
     PRM_Name("debug", "Debug"),         // Some extra info printed to std::clog
     PRM_Name("timer", "Timer"),         // Set timer to record how long it takes
     PRM_Name("debugfiles", "Debug Files"),  // Leave tmp files available for debugging
-    PRM_Name("mesh", "Mesh Name"),      // Name your mesh if you'd like
+    PRM_Name("mesh", "Mesh Name (optional)"), // Name your mesh if you'd like
     PRM_Name("filename", "File Name"),  // 3mf file name
     PRM_Name("title", "Title (optional)"), // 3mf header option
     PRM_Name("description", "Description (optional)"), // 3mf header option
@@ -123,6 +123,10 @@ static PRM_Name names[] = {
     PRM_Name("splitObjects", "Split into Objects"), // One 3mf object per value of a primitive attribute
     PRM_Name("objectAttrib", "Object Attribute"),   // The primitive attribute to split by
     PRM_Name("allowPacked", "Write Packed Primitives as Instances"), // Write packed primitives as 3mf instances
+    PRM_Name("copyright", "Copyright (optional)"),          // 3mf header option
+    PRM_Name("licenseterms", "License Terms (optional)"),   // 3mf header option
+    PRM_Name("rating", "Rating (optional)"),                // 3mf header option
+    PRM_Name("creationdate", "Creation Date (optional)"),   // 3mf header option
 };
 
 // SOP parameter defaults
@@ -132,11 +136,21 @@ static PRM_Default  convertit(1); // Houdini's Cd is linear and 3mf colors are s
 static PRM_Default  debugit(0);
 static PRM_Default  timeit(0);
 static PRM_Default  debugfilesn(0);
-static PRM_Default  meshn(0, "my-mesh");
-static PRM_Default  filen(0, "my-model.3mf");
+// Empty, so each object is named by its mesh_name primitive attribute unless a name is typed in. (Before, the
+// default was "my-mesh", which named every object that and set mesh_name aside. A parameter left at its default
+// isn't stored in the hip file, so existing nodes that never changed it now use mesh_name too.)
+static PRM_Default  meshn(0, "");
+// Next to the hip file. (Before, "my-model.3mf" went to Houdini's current folder, which is hard to predict. A
+// parameter left at its default isn't stored in the hip file, so existing nodes that never changed it now write
+// next to their hip file too.)
+static PRM_Default  filen(0, "$HIP/my-model.3mf");
 static PRM_Default  titlen(0, "Model Saved from Houdini");
 static PRM_Default  descriptionn(0, "");
 static PRM_Default  designern(0, "");
+static PRM_Default  copyrightn(0, "");
+static PRM_Default  licensetermsn(0, "");
+static PRM_Default  ratingn(0, "");
+static PRM_Default  creationdaten(0, "");
 // Off by default: a parameter left at its default isn't stored in the hip file, so a default of on would
 // change what existing Save3mf nodes write (files from Read3mf carry object_id).
 static PRM_Default  splitn(0);
@@ -157,11 +171,15 @@ SOP_Save3mf::myTemplateList[] = {
     PRM_Template(PRM_TOGGLE,    1, &names[12], &splitn, 0, 0, 0, 0, 1, "Write one 3mf object per distinct value of the Object Attribute, instead of a single object for the whole input."),
     PRM_Template(PRM_STRING,    1, &names[13], &objectattribn, 0, 0, 0, 0, 1, "Primitive attribute holding each primitive's object id. With an integer attribute, the values (1 or greater) become the objects' ids in the file: with Split into Objects on, one object per value; with it off, the single object takes the first primitive's value. A string attribute can be used for splitting, with the objects numbered automatically. The default, object_id, is the attribute Read3mf adds."),
     PRM_Template(PRM_TOGGLE,    1, &names[14], &allowpackedn, 0, 0, 0, 0, 1, "Write packed primitives as 3mf instances: each distinct packed geometry is written once, as an object, and each packed primitive becomes a build item placing it with its transform. Packs inside packs become 3mf components. Off: packed primitives are an error; unpack them first."),
-    PRM_Template(PRM_STRING,	1, &names[5], &meshn, 0, 0, 0, 0, 1, "Name of the mesh in the 3mf file. If this is set it names every object. Leave it empty to name each object by its mesh_name primitive attribute, which Read3mf writes."),
-    PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf output file. If this parameter is empty and a detail string attribute out_filename is set, then that attribute value will be used."),
+    PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf output file. The default, $HIP/my-model.3mf, writes it next to the hip file. If this parameter is empty and a detail string attribute out_filename is set, then that attribute value will be used."),
+    PRM_Template(PRM_STRING,	1, &names[5], &meshn, 0, 0, 0, 0, 1, "Optional name for the objects in the 3mf file. Empty (the default): each object is named by its mesh_name primitive attribute, which Read3mf writes. Set: this name is given to every object, and any mesh_name attribute is ignored, with a warning. Handy for a model with a single object."),
     PRM_Template(PRM_STRING,    1, &names[7], &titlen, 0, 0, 0, 0, 1, "Optional title to include in the 3mf header. If this parameter is empty and a detail string attribute out_title is set, that attribute value will be used."),
     PRM_Template(PRM_STRING,    1, &names[8], &descriptionn, 0, 0, 0, 0, 1, "Optional description to include in the 3mf header. If this parameter is empty and a detail string attribute out_description is set, that attribute value will be used."),
     PRM_Template(PRM_STRING,    1, &names[9], &designern, 0, 0, 0, 0, 1, "Optional designer's name to include in the 3mf header. If this parameter is empty and a detail string attribute out_designer is set, that attribute value will be used."),
+    PRM_Template(PRM_STRING,    1, &names[15], &copyrightn, 0, 0, 0, 0, 1, "Optional copyright notice to include in the 3mf header, e.g. (c) 2026 Palace3D. If this parameter is empty and a detail string attribute out_copyright is set, that attribute value will be used."),
+    PRM_Template(PRM_STRING,    1, &names[16], &licensetermsn, 0, 0, 0, 0, 1, "Optional license terms to include in the 3mf header, e.g. CC BY-NC 4.0, or the terms under which the model may be printed. If this parameter is empty and a detail string attribute out_licenseterms is set, that attribute value will be used."),
+    PRM_Template(PRM_STRING,    1, &names[17], &ratingn, 0, 0, 0, 0, 1, "Optional rating to include in the 3mf header. The 3mf specification doesn't define its form, so any text will do. If this parameter is empty and a detail string attribute out_rating is set, that attribute value will be used."),
+    PRM_Template(PRM_STRING,    1, &names[18], &creationdaten, 0, 0, 0, 0, 1, "Optional date the model was first created, to include in the 3mf header, e.g. 2026-11-29. Any text will do. If this parameter is empty and a detail string attribute out_creationdate is set, that attribute value will be used. The modification date is always written, as the time of the save."),
     PRM_Template(PRM_CALLBACK,  1, &names[10], 0, 0, 0, &SOP_Save3mf::save, 0, 1, "Save the 3mf model."),
     PRM_Template(),
 };
@@ -286,6 +304,19 @@ xmlEscape(const std::string& text) {
 
 
 //
+// The name attribute of a 3mf object, with its leading space: name="..." with the text escaped, or nothing for an
+// empty name, since the attribute is optional (3mf Core Specification) and an empty one names nothing.
+//
+static std::string
+nameAttribute(const std::string& name) {
+    if (name.empty()) {
+        return std::string();
+    }
+    return " name=\"" + xmlEscape(name) + "\"";
+}
+
+
+//
 // Utility function to ensure all parent directories exist for a given file path.
 // Return true if the directories were created or already exist.
 //
@@ -360,6 +391,31 @@ generateTimestampString() {
     st << std::setfill('0') << std::setw(3) << ms_remainder;
 
     return st.str();
+}
+
+
+//
+// The current local time as an ISO 8601 date and time with its offset from UTC, e.g.
+// 2026-11-29T17:14:05-08:00, for the ModificationDate metadata. (generateTimestampString() is for file names,
+// which can't hold ':'.) strftime's %z gives -0800, so the colon is added.
+//
+std::string
+generateISOTimestamp() {
+    std::time_t tt = std::time(nullptr);
+    std::tm tm = *std::localtime(&tt);
+    char buf[64];
+    if (std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm) == 0) {
+        return std::string();
+    }
+    std::string result(buf);
+    char zone[16];
+    if (std::strftime(zone, sizeof(zone), "%z", &tm) > 0) {
+        std::string z(zone);
+        if (z.size() == 5 && (z[0] == '+' || z[0] == '-')) {
+            result += z.substr(0, 3) + ":" + z.substr(3, 2);
+        }
+    }
+    return result;
 }
 
 
@@ -549,6 +605,10 @@ SOP_Save3mf::cookMySop(OP_Context &context)
     this->TITLE(this->title, t);
     this->DESCRIPTION(this->description, t);
     this->DESIGNER(this->designer, t);
+    this->COPYRIGHT(this->copyright, t);
+    this->LICENSETERMS(this->licenseterms, t);
+    this->RATING(this->rating, t);
+    this->CREATIONDATE(this->creationdate, t);
     this->splitObjects = this->SPLITOBJECTS(t);
     this->OBJECTATTRIB(this->objectAttrib, t);
     this->allowPacked = this->ALLOWPACKED(t);
@@ -556,7 +616,8 @@ SOP_Save3mf::cookMySop(OP_Context &context)
     LOG_DEBUG(this->debug, "Entering cookMySop");
 
     // If the incoming geometry carries string detail attributes named "out_filename",
-    // "out_title", "out_description" or "out_designer", and the matching parameters are empty, use the
+    // "out_title", "out_description", "out_designer", "out_copyright", "out_licenseterms", "out_rating" or
+    // "out_creationdate", and the matching parameters are empty, use the
     // attributes for the parameter values. This lets upstream nodes (e.g. a wrangle building a name from
     // other parameters) drive these fields dynamically without needing an expression that would re-cook
     // this node's own (already-locked) input chain. A parameter that isn't empty always wins, with a
@@ -584,6 +645,10 @@ SOP_Save3mf::cookMySop(OP_Context &context)
     useDetailAttr("out_title", "Title", this->title);
     useDetailAttr("out_description", "Description", this->description);
     useDetailAttr("out_designer", "Designer", this->designer);
+    useDetailAttr("out_copyright", "Copyright", this->copyright);
+    useDetailAttr("out_licenseterms", "License Terms", this->licenseterms);
+    useDetailAttr("out_rating", "Rating", this->rating);
+    useDetailAttr("out_creationdate", "Creation Date", this->creationdate);
 
     this->start = generateTimestamp();
     this->timeString = generateTimestampString();
@@ -995,7 +1060,7 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
     // First add the object string with default property info
     std::string uuid_str = generatePseudoUUID();
     this->modelOutput.append("<object id=\"" + std::to_string(objId));
-    this->modelOutput.append("\" name=\"" + xmlEscape(objName) + "\" type=\"model\" pid=\"");
+    this->modelOutput.append("\"" + nameAttribute(objName) + " type=\"model\" pid=\"");
     this->modelOutput.append(std::to_string(this->defaultColorResource));
     this->modelOutput.append("\" pindex=\"0\" p:UUID=\"" + uuid_str + "\">\n");
 
@@ -1297,13 +1362,14 @@ void
 SOP_Save3mf::warnMeshNameIgnored() {
     this->saveWarning("Mesh Name parameter is set, but a 'mesh_name' primitive attribute is also present on "
         "the input geometry; the parameter value was used instead of the attribute. "
-        "Clear Mesh Name to use mesh_name.");
+        "Clear Mesh Name (its default is empty) to use the primitive attribute mesh_name instead.");
 }
 
 
 //
 // The name of one object made of the primitives prims: the Mesh Name parameter if it's set (with a warning if
-// that sets mesh_name attributes aside), otherwise the first non-empty mesh_name primitive attribute value.
+// that sets mesh_name attributes aside), otherwise the first non-empty mesh_name primitive attribute value, or
+// no name if there's neither (Mesh Name is empty by default).
 // One object can have only one name, so if the primitives carry several different names, the first is used,
 // with a warning. where is as for checkPrimitives().
 //
@@ -1733,8 +1799,8 @@ SOP_Save3mf::writePackedGeo(const GU_Detail* work, std::vector<PackedGeo>& geos,
     PackedGeo &g = geos[i];
     g.objId = (g.fileId > 0) ? g.fileId : this->resourceId++;
     std::string uuid_str = generatePseudoUUID();
-    this->modelOutput.append("<object id=\"" + std::to_string(g.objId) + "\" name=\"" + xmlEscape(g.name)
-        + "\" type=\"model\" p:UUID=\"" + uuid_str + "\">\n");
+    this->modelOutput.append("<object id=\"" + std::to_string(g.objId) + "\"" + nameAttribute(g.name)
+        + " type=\"model\" p:UUID=\"" + uuid_str + "\">\n");
     this->modelOutput.append(" <components>\n");
     for (const auto &component : components) {
         this->modelOutput.append("  <component objectid=\"" + std::to_string(component.first) + "\" transform=\""
@@ -2452,8 +2518,20 @@ SOP_Save3mf::writeHeader(bool material_ext, bool boolean_ext, bool production_ex
         this->modelOutput.append(xmlEscape(this->designer));
         this->modelOutput.append("</metadata>\n");
     }
+    // The other metadata names the 3mf Core Specification defines, each written only if it's set.
+    auto optionalMetadata = [&](const char* name, const std::string& value) {
+        if (!value.empty()) {
+            this->modelOutput.append(std::string("<metadata name=\"") + name + "\">");
+            this->modelOutput.append(xmlEscape(value));
+            this->modelOutput.append("</metadata>\n");
+        }
+    };
+    optionalMetadata("Copyright", this->copyright);
+    optionalMetadata("LicenseTerms", this->licenseterms);
+    optionalMetadata("Rating", this->rating);
+    optionalMetadata("CreationDate", this->creationdate);
     this->modelOutput.append("<metadata name=\"ModificationDate\">");
-    this->modelOutput.append(this->timeString);
+    this->modelOutput.append(generateISOTimestamp());
     this->modelOutput.append("</metadata>\n");
 
     LOG_DEBUG(this->debug, "Exiting writeHeader");

@@ -31,7 +31,7 @@ rem                matching triplet; those live in packaging\triplets.
 
 rem Houdini 22.0: accepts compilers 19.00 to 19.59. Uses Visual Studio's
 rem default compiler.
-set "HOUDINI_22_0=C:\Program Files\Side Effects Software\Houdini 22.0.429"
+set "HOUDINI_22_0=C:\Program Files\Side Effects Software\Houdini 22.0.508"
 set "TOOLSET_22_0="
 set "TRIPLET_22_0=x64-windows-static-md"
 

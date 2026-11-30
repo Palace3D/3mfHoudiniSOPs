@@ -482,6 +482,9 @@ namespace HDK_Sample {
 	std::string importedApplication;
 	std::string importedCopyright;
 	std::string importedModificationDate;
+	std::string importedLicenseTerms;
+	std::string importedRating;
+	std::string importedCreationDate;
 
         // True if we decoded colors from sRGB in a file written by a Save3mf older than 3.1, which never
         // encoded them, and the decode changed at least one of them. Set in parseModel(), reset in clearData(),
