@@ -23,7 +23,12 @@ example from a Copy to Points with Pack and Instance on) as 3mf
 instances: each distinct packed geometry is written once, and each
 packed primitive places it with its own transform.
 
-The input must be triangles, including inside packed primitives.
+Signed distance volumes in the input (VDBs or Houdini volumes) named
+in __Level Set Volumes__ are written as level sets of the 3mf
+Volumetric Extension: objects whose shape is the surface where the
+distance is zero, rather than a mesh. See Level Sets, below.
+
+The input's polygons must be triangles, including inside packed primitives.
 Problems stop the save with an error on the node; warnings from the
 last save stay on the node until the next one.
 
@@ -63,6 +68,53 @@ TIP:
     instead; it is no longer used. Set `s@mesh_name` in a Primitive
     Wrangle instead.)
 
+== Level Sets ==
+
+A level set object gets its shape from a signed distance field: a
+volume whose value at each point is the distance to the surface,
+negative inside and positive outside, as VDB from Polygons and
+IsoOffset make it. The 3mf Volumetric Extension stores such a field as
+a stack of PNG images, one per layer of voxels, and the printer finds
+the surface where the distance is zero. A shape described this way
+needs no triangles, however fine its detail.
+
+Save3mf writes each volume whose `name` attribute matches __Level Set
+Volumes__ (by default, `surface`) as an object of its own:
+
+- The values are written on the volume's own voxels, so its voxel size
+  sets the file's resolution. For a VDB, the written region is its
+  active voxels plus one voxel all round. To write at a different
+  resolution, resample first, for example with a VDB Resample SOP.
+- Each layer of voxels along the volume's third axis (Z, for a volume
+  that isn't rotated) is one PNG, in `/3D/volumetric/` inside the
+  file, so a volume 400 voxels tall writes 400 images.
+- The object is placed where the volume is, with any rotation or
+  scale of the volume's own transform.
+- Its id and name follow the same rules as mesh objects: the
+  __Object Attribute__ (by default `object_id`) on the volume
+  primitive gives its id, and __Mesh Name__ or the volume primitive's
+  `mesh_name` attribute its name. An id of 0, which a volume gets when
+  merged with geometry that has `object_id`, means the object is
+  numbered automatically. __Split into Objects__ doesn't affect level
+  sets: each volume is always one object.
+- The file marks the Volumetric Extension as required, as the
+  extension says it must. A program that doesn't understand the
+  extension (most slicers, so far) should then refuse the file rather
+  than print it without its level set objects.
+
+Volumes that don't match __Level Set Volumes__ aren't written, and
+the node warns, naming them.
+
+[Node:sop/hdk_read3mf] reads level sets back in as volumes named
+`surface`, so a file read and saved again keeps them.
+
+NOTE:
+    The 3mf Consortium's viewer Gladius currently shows level sets
+    turned 180 degrees about Z compared with the Volumetric
+    Extension's definition (the layout in its Figure 3-1), which
+    Save3mf follows. Features on +X and +Y appear on -X and -Y
+    there.
+
 == Limitations ==
 
 Each item below says what happens when the input is affected.
@@ -84,6 +136,15 @@ Each item below says what happens when the input is affected.
 - Mirrored packed assemblies. A packed primitive with a mirroring
   transform that itself contains packed primitives can't be written;
   the save stops with an error. Unpack it first.
+
+- Volumes. Only level sets (signed distance fields) are currently
+  written. The Volumetric Extension can also carry color, material
+  mixtures and other properties through a volume; Save3mf doesn't
+  write those yet. Volumes inside packed primitives stop the save
+  with an error; unpack them first. A volume whose voxels aren't
+  evenly spaced (a frustum-shaped volume, for example) can't be
+  described by a 3mf level set, and stops the save with an error;
+  resample it first.
 
 @parameters
 
@@ -332,6 +393,48 @@ Write Packed Primitives as Instances:
     Packed Disk files) can be written. Others, such as packed
     fragments or Alembic, stop the save with an error; unpack them
     first.
+
+Level Set Volumes:
+    #id: levelsetVolumes
+    The volumes to write as level set objects, matched against each
+    volume primitive's `name` attribute. Separate several names with
+    spaces; `*` matches any run of characters and `?` any one
+    character, and a name starting with `^` takes matching volumes
+    back out (`* ^density` is every volume but `density`). The
+    default, `surface`, is the name VDB from Polygons gives a signed
+    distance field. Empty: no level sets are written.
+
+    Each matching volume must hold one value per voxel: a signed
+    distance, negative inside the shape and positive outside. A VDB
+    whose class isn't "level set" is written anyway, with a warning.
+    See Level Sets, above.
+
+Bit Depth:
+    #id: volumeBitDepth
+    Bits per voxel in the PNG images that hold the level sets.
+
+    * 16-bit (the default): each stored distance is one of 65,536
+      steps across the stored range, as the 3mf Volumetric Extension
+      recommends for distances. With the volume's whole range stored,
+      say 40 mm for a large part, a step is under a micron.
+    * 8-bit: 256 steps, so files are about half the size but each
+      step is 1/255 of the stored range. That's only fine enough with
+      a small __Distance Range__: with a range of plus or minus 3
+      voxel sizes, a step is about 1/40 of a voxel.
+
+Distance Range:
+    #id: distanceRange
+    How much of each distance field to store, in model units
+    (millimeters).
+
+    * 0 (the default): the volume's whole range of values is stored,
+      from its most negative to its most positive.
+    * Greater than 0: distances are clamped to plus or minus this
+      value. The surface depends only on the values within a voxel or
+      two of it, so this loses nothing that shapes the object, and
+      each stored step gets finer. 3 to 5 times the voxel size is
+      plenty. Below 2 voxel sizes the surface can come out lumpy, and
+      the node warns. Mostly useful with 8-bit.
 
 Save:
     #id: saveBtn

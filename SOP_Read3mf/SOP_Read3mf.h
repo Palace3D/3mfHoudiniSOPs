@@ -32,6 +32,8 @@
  * The Read3mf SOP.  This SOP reads in a geometry from the filesystem in the 3mf format.
  * We try to adhere to The 3mf Core Specification and most of the 3mf Materials
  * Specification: https://github.com/3mfconsortium
+ * Level sets of the 3mf Volumetric Extension come in as Houdini volumes:
+ * https://github.com/3MFConsortium/spec_volumetric
  */
 
 
@@ -550,6 +552,29 @@ namespace HDK_Sample {
         // key: texid of texture, value: the file path to the original texture on disk
         std::unordered_map<int, std::string>                textureFilesDict;
 
+        // 3mf Volumetric Extension: an <image3d> (a stack of PNG images, one per sheet)
+        struct Image3DData {
+            std::string                 name;
+            int                         rows = 0;       // rowcount: pixel rows per sheet (the v direction)
+            int                         columns = 0;    // columncount: pixel columns per sheet (the u direction)
+            int                         sheets = 0;     // sheetcount (the w direction)
+            std::vector<std::string>    paths;          // each sheet's part name, e.g. "/3D/volumetric/a/s0.png"
+        };
+
+        // 3mf Volumetric Extension: a <functionfromimage3d>, which samples an image3d
+        struct FunctionFromImageData {
+            std::string     name;
+            int             imageId = -1;
+            double          valueOffset = 0.0;
+            double          valueScale = 1.0;
+            bool            nearest = false;            // filter: "nearest", or the default "linear"
+            int             tile[3] = {0, 0, 0};        // tilestyle u, v, w: 0 wrap (default), 1 mirror, 2 clamp
+        };
+
+        // key: resource id, value: the image3d or function
+        std::unordered_map<int, Image3DData>            image3dDict;
+        std::unordered_map<int, FunctionFromImageData>  functionDict;
+
         // The build items in the order the file lists them: the object each places, and its transform
         std::vector<std::pair<int, UT_Matrix4>>  buildItems;
 
@@ -592,6 +617,9 @@ namespace HDK_Sample {
         SOP_Read3mf::ErrorCode      handleObject(tinyxml2::XMLElement* element);
         SOP_Read3mf::ErrorCode      handleMesh(tinyxml2::XMLElement* element, int& numVertices, int& numTriangles, const int objID);
         SOP_Read3mf::ErrorCode      handleComponent(tinyxml2::XMLElement* element, int parentID);
+        SOP_Read3mf::ErrorCode      handleImage3D(tinyxml2::XMLElement* element);
+        SOP_Read3mf::ErrorCode      handleFunctionFromImage3D(tinyxml2::XMLElement* element);
+        SOP_Read3mf::ErrorCode      handleLevelSet(tinyxml2::XMLElement* element, const int objID);
         SOP_Read3mf::ErrorCode      handleVertices(tinyxml2::XMLElement* element, int& numVertices, const int objID);
         SOP_Read3mf::ErrorCode      handleTriangles(tinyxml2::XMLElement* element, int& numTriangles, const int objID);
         SOP_Read3mf::ErrorCode      handleTriangle(tinyxml2::XMLElement* element, int& numTriangles, const int objID,

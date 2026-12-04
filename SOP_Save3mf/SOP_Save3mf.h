@@ -32,6 +32,8 @@
  * The Save3mf SOP.  This SOP saves a geometry to the filesystem in the 3mf format.
  * We try to adhere to The 3mf Core Specification and most of the 3mf Materials
  * Specification: https://github.com/3mfconsortium
+ * Signed distance volumes are written as level sets of the 3mf Volumetric Extension:
+ * https://github.com/3MFConsortium/spec_volumetric
  */
 
 
@@ -129,7 +131,9 @@ private:
     // 3.3: Copyright, LicenseTerms, Rating and CreationDate metadata (parameters or out_* detail attributes);
     //      ModificationDate in ISO 8601 form (e.g. 2026-11-29T17:14:05-08:00); objects without a name get no
     //      name attribute; Mesh Name and File Name defaults changed (empty, and $HIP/my-model.3mf)
-    static constexpr const char*    EXPORTER_VERSION = "3.3";
+    // 4.0: signed distance volumes (VDB or Houdini volumes) written as level set objects of the 3mf Volumetric
+    //      Extension ("Level Set Volumes"), with their voxels as PNG image stacks under /3D/volumetric/
+    static constexpr const char*    EXPORTER_VERSION = "4.0";
     // Color for default object-level property, unless discovered otherwise
     static constexpr std::array<int, 3>    DEFAULT_COLOR = {0xff, 0xff, 0xff};
 
@@ -152,6 +156,9 @@ private:
     bool                SPLITOBJECTS(fpreal t) { return evalInt("splitObjects", 0, t); }
     bool                ALLOWPACKED(fpreal t) { return evalInt("allowPacked", 0, t); }
     void                OBJECTATTRIB(std::string& my_attrib, fpreal t) { UT_StringHolder result; evalString(result, "objectAttrib", 0, t); my_attrib = result.toStdString(); return;}
+    void                LEVELSETVOLUMES(std::string& my_names, fpreal t) { UT_StringHolder result; evalString(result, "levelsetVolumes", 0, t); my_names = result.toStdString(); return;}
+    int                 VOLUMEBITDEPTH(fpreal t) { return evalInt("volumeBitDepth", 0, t) == 0 ? 8 : 16; }
+    fpreal              DISTANCERANGE(fpreal t) { return evalFloat("distanceRange", 0, t); }
     std::string         filename;
     std::string         mesh;
     bool                flip = true;
@@ -170,6 +177,9 @@ private:
     bool                splitObjects = false;
     std::string         objectAttrib;
     bool                allowPacked = false;
+    std::string         levelsetVolumes;        // name pattern of the volumes to write as level sets
+    int                 volumeBitDepth = 16;    // 8 or 16 bits per voxel in the PNG image stacks
+    fpreal              distanceRange = 0.0;    // 0: the volume's own range of values; otherwise +/- this
 
     // Errors and warnings from the last save, put back on the node on each cook that doesn't save
     std::vector<std::string>    lastSaveErrors;
@@ -216,6 +226,22 @@ private:
 
     // Keeps packed geometries alive during a save, since they're told apart by address
     std::vector<GU_ConstDetailHandle>   packedHandles;
+
+    // A signed distance volume of the input written as a level set object (3mf Volumetric Extension): the volume
+    // primitive, its name attribute, and the object's id (0 = automatic) and name
+    struct LevelSetPart {
+        GA_Offset               prim = GA_INVALID_OFFSET;
+        std::string             volumeName;
+        int                     fileId = 0;
+        std::string             name;
+    };
+
+    // Image sheets (PNG files) written for level sets during this save, as paths inside the package without the
+    // leading slash (e.g. "3D/volumetric/surface_5/sheet0000.png"). The files themselves are in tmpDir.
+    std::vector<std::string>    volumeSheets;
+
+    // Temp folder the package's files are put together in before they're zipped, ending in a slash
+    std::string                 tmpDir;
 
     // A struct to hold base color texture info for a prim
     struct BaseColorInfo {
@@ -297,7 +323,11 @@ private:
     const GU_Detail *input_gdb = nullptr;
 
     static int              save(void *data, int index, fpreal t, const PRM_Template *tplate);
-    void                    writeHeader(bool material_ext = false, bool boolean_ext = false, bool production_ext = false);
+    void                    writeHeader(bool material_ext = false, bool boolean_ext = false, bool production_ext = false,
+                                bool volumetric_ext = false);
+    SOP_Save3mf::ErrorCode  gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& levelsets,
+                                std::vector<GA_Offset>& volumePrims);
+    SOP_Save3mf::ErrorCode  writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& objId);
     SOP_Save3mf::ErrorCode  buildModel(const GU_Detail* gdp);
     SOP_Save3mf::ErrorCode  write3mfItem(const GU_Detail* gdp, int objectId);
     SOP_Save3mf::ErrorCode  write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::string& objName,

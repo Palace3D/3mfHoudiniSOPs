@@ -21,6 +21,9 @@ WARNING:
     change. Turn Convert sRGB off and press Read again to
     reproduce the original colors.
 
+Objects whose shape is a level set (3mf Volumetric Extension) come
+in as Houdini volumes; see Level Sets, below.
+
 The Limitations section, below, lists the parts of the 3mf
 specifications Read3mf doesn't yet support.
 
@@ -100,6 +103,48 @@ The triangles inside keep `object_id`, `mesh_name`, `model_file` and
 different names so that an Unpack SOP copying attributes down onto
 the triangles doesn't overwrite them.
 
+== Level Sets ==
+
+The 3mf Volumetric Extension lets an object's shape be a level set
+instead of a mesh: a function of position (in practice a stack of
+images, one per layer of voxels), and the shape is where it's below
+zero. A box mesh bounds where the function is used. Save3mf writes
+such objects from signed distance volumes ([Node:sop/hdk_save3mf],
+__Level Set Volumes__).
+
+Read3mf brings each level set object in as a Houdini volume holding a
+signed distance: negative inside, zero on the surface, positive
+outside, as VDB from Polygons and IsoOffset make it. The volume:
+
+- Is named `surface`, the name [Node:sop/hdk_save3mf] writes level
+  sets from by default, so a file read and saved again keeps its
+  level sets.
+- Displays as its surface in the viewport. Convert VDB turns it into
+  a VDB; Convert Volume or VDB Convert turns it into polygons.
+- Covers the object's bounding box plus one voxel all round, with
+  voxels as small as the smallest voxel of the file's images. For a
+  file from [Node:sop/hdk_save3mf] they fall exactly on the original
+  voxels, so the values come back unchanged.
+- Is cut off at the bounding box, as the extension requires: each
+  voxel holds the larger of the file's value and the distance to the
+  box, so the shape is closed where the box cuts it.
+- Has the same primitive attributes as a mesh object's triangles
+  (`object_id`, `mesh_name`, `model_file`, `file_object_id`), and is
+  placed by build items and components as meshes are, including
+  with __Read Instances as Packed Primitives__.
+
+The function is sampled as the extension describes, with the file's
+filter (linear or nearest) and tile styles (wrap, mirror or clamp),
+so files that tile a small image across a large box (a lattice, for
+example) come in whole.
+
+NOTE:
+    The 3mf Consortium's viewer Gladius currently shows level sets
+    turned 180 degrees about Z compared with the extension's
+    definition (the layout in its Figure 3-1), so a file that looks
+    right in Gladius can come in turned in Houdini, and the other way
+    round.
+
 == Materials and Shaders ==
 
 If the 3mf file has texture or multi-property data (and Only
@@ -139,8 +184,8 @@ NOTE:
 == Limitations ==
 
 Read3mf supports the 3mf Core Specification, most of the Materials
-Specification, and models split across several model files (the
-Production Extension). Each item below says what happens when a file
+Specification, models split across several model files (the
+Production Extension), and level sets (the Volumetric Extension). Each item below says what happens when a file
 is affected.
 
 - Multiproperties: the `multiply` blend method. Multiproperties
@@ -174,8 +219,25 @@ is affected.
   from the root model file is not currently supported. The import
   stops with an error naming the file.
 
+- Level sets: the bounding mesh. A level set is meant to be clipped
+  to its mesh, unless the file says the mesh's bounding box is
+  enough. Read3mf currently always clips to the bounding box, and
+  puts a warning on the node when the file asks for the mesh. Where
+  the mesh isn't a box, the shape can come out larger.
+
+- Volumetric data and implicit functions. Of the 3mf Volumetric
+  Extension, only level sets whose function is a stack of images are
+  currently read. Volumetric color, material mixtures and properties
+  (`<volumedata>`) are skipped, with a warning on the node, and the
+  shapes they apply to come in without them. Level sets made from
+  implicit functions (3mf Implicit Extension) are left out, with a
+  warning.
+
+- Level set size. A level set that would need more than 512 x 512 x
+  512 voxels stops the import with an error.
+
 - Other extensions. Read3mf currently understands only the
-  Materials and Production extensions. If a file says it requires any
+  Materials, Production and Volumetric extensions. If a file says it requires any
   other 3mf extension (such as Slice or Beam Lattice), Read3mf still
   reads it, but puts a warning on the node naming those extensions.
   Anything in the file that depends on them is ignored, so the result
