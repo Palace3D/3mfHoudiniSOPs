@@ -135,7 +135,7 @@ static PRM_Name names[] = {
     PRM_Name("licenseterms", "License Terms (optional)"),   // 3mf header option
     PRM_Name("rating", "Rating (optional)"),                // 3mf header option
     PRM_Name("creationdate", "Creation Date (optional)"),   // 3mf header option
-    PRM_Name("levelsetVolumes", "Level Set Volumes"),       // Volumes written as level set objects
+    PRM_Name("volumes", "Volumes"),                         // The Volumes list: volumes to write, and as what
     PRM_Name("volumeBitDepth", "Bit Depth"),                // Bits per voxel in the volumes' PNG images
     PRM_Name("distanceRange", "Distance Range"),            // Distances kept in the level sets (0 = all)
 };
@@ -147,6 +147,26 @@ static PRM_Name     bitDepthChoices[] = {
     PRM_Name(0),
 };
 static PRM_ChoiceList   bitDepthMenu(PRM_CHOICELIST_SINGLE, bitDepthChoices);
+
+// The Volumes list: one entry per name pattern, each with a role. (# is replaced by the entry's number.)
+static PRM_Name     volumeEntryNames[] = {
+    PRM_Name("volumeName#", "Volume Name"),
+    PRM_Name("volumeRole#", "Role"),
+};
+static PRM_Name     volumeRoleChoices[] = {
+    PRM_Name("levelset", "Level Set"),
+    PRM_Name("color", "Color"),
+    PRM_Name(0),
+};
+static PRM_ChoiceList   volumeRoleMenu(PRM_CHOICELIST_SINGLE, volumeRoleChoices);
+static PRM_Default  volumeNameDefault(0, "surface"); // The name VDB from Polygons and IsoOffset give an SDF
+static PRM_Default  volumeRoleDefault(0);            // Level Set
+static PRM_Default  volumesCountDefault(1);          // One entry: surface, as a level set
+static PRM_Template volumeEntryTemplates[] = {
+    PRM_Template(PRM_STRING,    1, &volumeEntryNames[0], &volumeNameDefault, 0, 0, 0, 0, 1, "Names of the volumes (VDB or Houdini volumes, by their name attribute) this entry writes. Space-separated, with * and ? wildcards and ^ to exclude, e.g. surface or body*. For Color, a vector volume with this name, or three volumes with this name plus .x, .y, .z (or .r, .g, .b), e.g. Cd."),
+    PRM_Template(PRM_ORD,       1, &volumeEntryNames[1], &volumeRoleDefault, &volumeRoleMenu, 0, 0, 0, 1, "What the volumes are written as. Level Set: a signed distance field (negative inside) written as an object whose shape is its zero surface. Color: linear Cd written as volumetric color of the objects with the same object id (or of every object, for id 0)."),
+    PRM_Template(),
+};
 
 // SOP parameter defaults
 static PRM_Default  flipit(1);  // Houdini winds in opposite order of 3mf
@@ -175,7 +195,6 @@ static PRM_Default  creationdaten(0, "");
 static PRM_Default  splitn(0);
 static PRM_Default  objectattribn(0, "object_id"); // The attribute Read3mf writes
 static PRM_Default  allowpackedn(0);    // Off: packed input is an error, as in earlier versions
-static PRM_Default  levelsetn(0, "surface");    // The name VDB from Polygons and IsoOffset give an SDF
 static PRM_Default  bitdepthn(1);       // 16-bit, as the Volumetric Extension recommends for distances
 static PRM_Default  distancerangen(0.0); // The volume's own range of values
 static PRM_Range    distanceRangeRange(PRM_RANGE_RESTRICTED, 0.0, PRM_RANGE_UI, 5.0);
@@ -194,7 +213,7 @@ SOP_Save3mf::myTemplateList[] = {
     PRM_Template(PRM_TOGGLE,    1, &names[12], &splitn, 0, 0, 0, 0, 1, "Write one 3mf object per distinct value of the Object Attribute, instead of a single object for the whole input."),
     PRM_Template(PRM_STRING,    1, &names[13], &objectattribn, 0, 0, 0, 0, 1, "Primitive attribute holding each primitive's object id. With an integer attribute, the values (1 or greater) become the objects' ids in the file: with Split into Objects on, one object per value; with it off, the single object takes the first primitive's value. A string attribute can be used for splitting, with the objects numbered automatically. The default, object_id, is the attribute Read3mf adds."),
     PRM_Template(PRM_TOGGLE,    1, &names[14], &allowpackedn, 0, 0, 0, 0, 1, "Write packed primitives as 3mf instances: each distinct packed geometry is written once, as an object, and each packed primitive becomes a build item placing it with its transform. Packs inside packs become 3mf components. Off: packed primitives are an error; unpack them first."),
-    PRM_Template(PRM_STRING,    1, &names[19], &levelsetn, 0, 0, 0, 0, 1, "Names of the volumes (VDB or Houdini volumes, by their name attribute) to write as 3mf level sets: signed distance fields, negative inside. Space-separated, with * and ? wildcards, e.g. surface or body*. Each becomes an object of its own. Other volumes are left out, with a warning. Empty: no level sets."),
+    PRM_Template(PRM_MULTITYPE_LIST, volumeEntryTemplates, 1, &names[19], &volumesCountDefault, 0, 0, "Volumes to write with the 3mf Volumetric Extension, one entry per name: signed distance volumes as level set objects, color volumes as volumetric color. Volumes not named here are left out, with a warning."),
     PRM_Template(PRM_ORD,       1, &names[20], &bitdepthn, &bitDepthMenu, 0, 0, 0, 1, "Bits per voxel in the PNG images that hold the level sets. 16-bit (the default, and what the 3mf Volumetric Extension recommends) keeps distances to 1/65535 of the stored range; 8-bit to 1/255 of it, which is only enough with a small Distance Range."),
     PRM_Template(PRM_FLT,       1, &names[21], &distancerangen, 0, &distanceRangeRange, 0, 0, 1, "0 (the default): store the volume's whole range of values. Otherwise distances are clamped to plus or minus this (in model units, millimeters), so the stored steps are finer. Only the values near the surface shape it, so 3 to 5 voxel sizes is plenty; less than 2 voxel sizes can make the surface lumpy. Mostly useful with 8-bit."),
     PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf output file. The default, $HIP/my-model.3mf, writes it next to the hip file. If this parameter is empty and a detail string attribute out_filename is set, then that attribute value will be used."),
@@ -421,27 +440,30 @@ safeFolderName(const std::string& name) {
 
 
 //
-// Write a grayscale PNG of width x height samples, row 0 at the top, with 8 or 16 bits per sample (samples are
-// then 0-255 or 0-65535). stb_image_write can only write 8 bits, and the 3mf Volumetric Extension recommends 16
-// for distances, so this writes the PNG itself with zlib. Each row uses the "Up" filter (the difference from the
-// row above), which suits smooth data like distance fields and compresses it well. Returns false on failure.
+// Write a PNG of width x height pixels, row 0 at the top, with 1 channel (grayscale) or 3 (RGB) and 8 or 16 bits
+// per sample (samples are then 0-255 or 0-65535, interleaved RGBRGB... for 3 channels). stb_image_write can only
+// write 8 bits, and the 3mf Volumetric Extension recommends 16, so this writes the PNG itself with zlib. Each row
+// uses the "Up" filter (the difference from the row above), which suits smooth data like distance fields and
+// compresses it well. Returns false on failure.
 //
 static bool
-writeGrayPNG(const std::string& path, int width, int height, int bitDepth, const std::vector<uint16_t>& samples) {
-    if (width <= 0 || height <= 0 || (bitDepth != 8 && bitDepth != 16)
-        || samples.size() != static_cast<size_t>(width) * height) {
+writePNG(const std::string& path, int width, int height, int channels, int bitDepth,
+         const std::vector<uint16_t>& samples) {
+    if (width <= 0 || height <= 0 || (bitDepth != 8 && bitDepth != 16) || (channels != 1 && channels != 3)
+        || samples.size() != static_cast<size_t>(width) * height * channels) {
         return false;
     }
     const size_t bytesPerSample = (bitDepth == 16) ? 2 : 1;
-    const size_t rowBytes = static_cast<size_t>(width) * bytesPerSample;
+    const size_t samplesPerRow = static_cast<size_t>(width) * channels;
+    const size_t rowBytes = samplesPerRow * bytesPerSample;
 
     // The raw image: each row is a filter type byte followed by the row's bytes (16-bit samples big-endian).
     std::vector<unsigned char> raw((rowBytes + 1) * height);
     std::vector<unsigned char> row(rowBytes);
     std::vector<unsigned char> previous(rowBytes, 0); // the row above the first counts as zeros
     for (int y = 0; y < height; ++y) {
-        const uint16_t* src = samples.data() + static_cast<size_t>(y) * width;
-        for (int x = 0; x < width; ++x) {
+        const uint16_t* src = samples.data() + static_cast<size_t>(y) * samplesPerRow;
+        for (size_t x = 0; x < samplesPerRow; ++x) {
             if (bitDepth == 16) {
                 row[2 * x] = static_cast<unsigned char>(src[x] >> 8);
                 row[2 * x + 1] = static_cast<unsigned char>(src[x] & 0xFF);
@@ -496,7 +518,7 @@ writeGrayPNG(const std::string& path, int width, int height, int bitDepth, const
     ihdr[0] = w >> 24; ihdr[1] = w >> 16; ihdr[2] = w >> 8; ihdr[3] = w;
     ihdr[4] = h >> 24; ihdr[5] = h >> 16; ihdr[6] = h >> 8; ihdr[7] = h;
     ihdr[8] = static_cast<unsigned char>(bitDepth);
-    ihdr[9] = 0;    // color type: grayscale
+    ihdr[9] = (channels == 3) ? 2 : 0;  // color type: RGB or grayscale
     ihdr[10] = 0;   // compression: deflate
     ihdr[11] = 0;   // filtering: adaptive (per-row filter types)
     ihdr[12] = 0;   // no interlacing
@@ -514,6 +536,187 @@ writeGrayPNG(const std::string& path, int width, int height, int bitDepth, const
 static bool
 isVolumePrimitive(const GA_Primitive* prim) {
     return dynamic_cast<const GEO_PrimVDB*>(prim) != nullptr || dynamic_cast<const GEO_PrimVolume*>(prim) != nullptr;
+}
+
+
+//
+// The voxels of a volume to write as an image stack: index lo to lo + count - 1 on each axis, the position of
+// voxel lo, and the axes (as the rows of a matrix: the step in position from one voxel to the next), so that
+// position = origin + (index - lo) * axes with Houdini's row vectors.
+//
+struct VoxelGrid {
+    int             lo[3] = {0, 0, 0};
+    int             count[3] = {0, 0, 0};
+    UT_Vector3D     origin;
+    UT_Matrix3D     axes;
+    double          voxelSize = 0.0;    // the shortest of the three axes
+};
+
+// The position of voxel (i, j, k) of a VDB or Houdini volume
+static UT_Vector3D
+voxelPosition(const GA_Primitive* prim, int i, int j, int k) {
+    UT_Vector3 p;
+    if (const GEO_PrimVDB* vdb = dynamic_cast<const GEO_PrimVDB*>(prim)) {
+        vdb->indexToPos(i, j, k, p);
+    } else if (const GEO_PrimVolume* vol = dynamic_cast<const GEO_PrimVolume*>(prim)) {
+        vol->indexToPos(i, j, k, p);
+    }
+    return UT_Vector3D(p);
+}
+
+// The value of voxel (i, j, k) of a scalar VDB or Houdini volume
+static double
+voxelValue(const GA_Primitive* prim, int i, int j, int k) {
+    if (const GEO_PrimVDB* vdb = dynamic_cast<const GEO_PrimVDB*>(prim)) {
+        return vdb->getValueAtIndexF(i, j, k);
+    }
+    if (const GEO_PrimVolume* vol = dynamic_cast<const GEO_PrimVolume*>(prim)) {
+        return vol->getValueAtIndex(i, j, k);
+    }
+    return 0.0;
+}
+
+//
+// Work out the voxels to write from a VDB or Houdini volume: for a Houdini volume all of them, for a VDB its active
+// voxels plus one voxel all round. Each axis is measured across the whole volume, first voxel to last, divided by the
+// number of steps: positions come as single-precision floats, so a one-voxel step is only good to about a millionth
+// of a millimeter, an error that grows a few hundred times over the width of the volume. 3mf can only map an image
+// stack with an affine transform, so check that this one is affine (a frustum-shaped volume, as some camera tools
+// make, isn't) at the far corner and the center, allowing for float rounding. Returns what's wrong, for a message
+// that starts with the volume's description, or an empty string.
+//
+static std::string
+findVoxelGrid(const GA_Primitive* prim, VoxelGrid& grid) {
+    const GEO_PrimVDB* vdb = dynamic_cast<const GEO_PrimVDB*>(prim);
+    const GEO_PrimVolume* vol = vdb ? nullptr : dynamic_cast<const GEO_PrimVolume*>(prim);
+    if (!vdb && !vol) {
+        return " isn't a volume.";
+    }
+    if (vol) {
+        vol->getRes(grid.count[0], grid.count[1], grid.count[2]);
+    } else {
+        UT_BoundingBox bbox;
+        vdb->getBBox(&bbox);
+        if (!bbox.isValid()) {
+            return " is empty (it has no active voxels), so there's nothing to write.";
+        }
+        // The voxel axes near index 0, only to find which indices the active region covers
+        const UT_Vector3D origin = voxelPosition(prim, 0, 0, 0);
+        UT_Matrix3D axes;
+        for (int a = 0; a < 3; ++a) {
+            const UT_Vector3D step = voxelPosition(prim, a == 0, a == 1, a == 2) - origin;
+            for (int c = 0; c < 3; ++c) {
+                axes(a, c) = step[c];
+            }
+        }
+        if (std::abs(axes.determinant()) < 1e-30) {
+            return " has a transform that flattens it, so its voxels can't be written.";
+        }
+        UT_Matrix3D toIndex = axes;
+        toIndex.invert();
+        double minIdx[3] = {1e300, 1e300, 1e300};
+        double maxIdx[3] = {-1e300, -1e300, -1e300};
+        for (int corner = 0; corner < 8; ++corner) {
+            const UT_Vector3D p((corner & 1) ? bbox.xmax() : bbox.xmin(), (corner & 2) ? bbox.ymax() : bbox.ymin(),
+                                (corner & 4) ? bbox.zmax() : bbox.zmin());
+            const UT_Vector3D index = (p - origin) * toIndex;
+            for (int a = 0; a < 3; ++a) {
+                minIdx[a] = std::min(minIdx[a], index[a]);
+                maxIdx[a] = std::max(maxIdx[a], index[a]);
+            }
+        }
+        for (int a = 0; a < 3; ++a) {
+            // One voxel more all round, so the outermost voxels are outside what the volume holds
+            grid.lo[a] = static_cast<int>(std::floor(minIdx[a] + 1e-6)) - 1;
+            const int hi = static_cast<int>(std::ceil(maxIdx[a] - 1e-6)) + 1;
+            grid.count[a] = hi - grid.lo[a] + 1;
+        }
+    }
+    if (grid.count[0] < 1 || grid.count[1] < 1 || grid.count[2] < 1) {
+        return " has no voxels, so there's nothing to write.";
+    }
+
+    const int* lo = grid.lo;
+    const int* count = grid.count;
+    grid.origin = voxelPosition(prim, lo[0], lo[1], lo[2]);
+    for (int a = 0; a < 3; ++a) {
+        int end[3] = {lo[0], lo[1], lo[2]};
+        UT_Vector3D step;
+        if (count[a] > 1) {
+            end[a] = lo[a] + count[a] - 1;
+            step = (voxelPosition(prim, end[0], end[1], end[2]) - grid.origin) / static_cast<double>(count[a] - 1);
+        } else {
+            end[a] = lo[a] + 1;
+            step = voxelPosition(prim, end[0], end[1], end[2]) - grid.origin;
+        }
+        for (int c = 0; c < 3; ++c) {
+            grid.axes(a, c) = step[c];
+        }
+    }
+    grid.voxelSize = 1e300;
+    for (int r = 0; r < 3; ++r) {
+        grid.voxelSize = std::min(grid.voxelSize,
+                                  UT_Vector3D(grid.axes(r, 0), grid.axes(r, 1), grid.axes(r, 2)).length());
+    }
+    if (std::abs(grid.axes.determinant()) < 1e-30 || grid.voxelSize <= 0.0) {
+        return " has a transform that flattens it, so its voxels can't be written.";
+    }
+    const int far[3] = {lo[0] + count[0] - 1, lo[1] + count[1] - 1, lo[2] + count[2] - 1};
+    const int mid[3] = {lo[0] + count[0] / 2, lo[1] + count[1] / 2, lo[2] + count[2] / 2};
+    const UT_Vector3D farPos = voxelPosition(prim, far[0], far[1], far[2]);
+    // A thousandth of a voxel, or float rounding at these distances from the origin, whichever is larger
+    const double tolerance = std::max(1e-3 * grid.voxelSize, 1e-5 * (grid.origin.length() + farPos.length()));
+    auto offAffine = [&](const int idx[3], const UT_Vector3D& actual) {
+        const UT_Vector3D offset(idx[0] - lo[0], idx[1] - lo[1], idx[2] - lo[2]);
+        return (actual - (grid.origin + offset * grid.axes)).length() > tolerance;
+    };
+    if (offAffine(far, farPos) || offAffine(mid, voxelPosition(prim, mid[0], mid[1], mid[2]))) {
+        return " has voxels that aren't evenly spaced (a frustum or other non-linear transform), which a 3mf image "
+            "stack can't describe. Resample it first, e.g. with a VDB Resample SOP.";
+    }
+    return "";
+}
+
+//
+// The image stack's UVW coordinates to object coordinates for a grid: position = (u, v, w, 1) * matrix, with u
+// from 0 to 1 across all count[0] voxels, outer edge to outer edge (so voxel i's center is at (i + 0.5) / count),
+// and so on. The 3mf transforms (level set, color) are its inverse.
+//
+static UT_Matrix4D
+stackToObject(const VoxelGrid& grid) {
+    UT_Matrix4D m;
+    m.identity();
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            m(r, c) = grid.axes(r, c) * grid.count[r];
+        }
+    }
+    for (int c = 0; c < 3; ++c) {
+        m(3, c) = grid.origin[c] - 0.5 * (grid.axes(0, c) + grid.axes(1, c) + grid.axes(2, c));
+    }
+    return m;
+}
+
+// Whether two grids hold the same voxels (for the three volumes of a color)
+static bool
+sameVoxelGrid(const VoxelGrid& a, const VoxelGrid& b) {
+    for (int i = 0; i < 3; ++i) {
+        if (a.count[i] != b.count[i]) {
+            return false;
+        }
+    }
+    const double tolerance = 1e-3 * a.voxelSize;
+    if ((a.origin - b.origin).length() > tolerance) {
+        return false;
+    }
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            if (std::abs(a.axes(r, c) - b.axes(r, c)) * a.count[r] > tolerance) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 
@@ -648,6 +851,7 @@ SOP_Save3mf::clearData() {
     this->lastSaveWarnings.clear();
     this->packedHandles.clear();
     this->volumeSheets.clear();
+    this->colorParts.clear();
 
     return ErrorCode::SUCCESS;
 }
@@ -814,7 +1018,7 @@ SOP_Save3mf::cookMySop(OP_Context &context)
     this->splitObjects = this->SPLITOBJECTS(t);
     this->OBJECTATTRIB(this->objectAttrib, t);
     this->allowPacked = this->ALLOWPACKED(t);
-    this->LEVELSETVOLUMES(this->levelsetVolumes, t);
+    this->gatherVolumeEntries(t);
     this->volumeBitDepth = this->VOLUMEBITDEPTH(t);
     this->distanceRange = this->DISTANCERANGE(t);
 
@@ -1137,7 +1341,9 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
     // The production extension seems to be necessary for the UUIDs the spec requests.
     // writeHeader() initiates the model info pushed to our 3mf string modelOutput with
     // the <model> keyword.
-    this->writeHeader(true, false, true, !levelsets.empty());
+    // Level sets need the Volumetric Extension marked as required; colors alone don't (Volumetric Extension, 1):
+    // a program that doesn't know the extension can still print the meshes, just without the color.
+    this->writeHeader(true, false, true, !levelsets.empty() || !this->colorParts.empty(), !levelsets.empty());
 
     // The beginning of the actual model section in 3mf.
     this->modelOutput.append("<resources>\n");
@@ -1161,6 +1367,13 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
     // Create a default color group and color if needed.
     this->defaultColor(geo);
 
+    // Volumetric colors, before the objects that refer to them
+    for (ColorPart &part : this->colorParts) {
+        if ((myError = this->writeColorVolume(input, part)) != ErrorCode::SUCCESS) {
+            return myError;
+        }
+    }
+
     // Now we collect the actual geometry information. Objects come after the color and texture
     // resources they refer to. items: the build items, as object id and transform.
     std::vector<std::pair<int, std::string>> items;
@@ -1171,7 +1384,7 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
         LOG_DEBUG(this->debug, "Writing mesh to " + topName);
         // Without packed primitives, the whole input as in earlier versions (prims null: every point).
         const std::vector<GA_Offset>* which = (geo == gdp) ? nullptr : &topPrims;
-        if (this->write3mfObjectMesh(geo, this->objectId, topName, which) != ErrorCode::SUCCESS) {
+        if (this->write3mfObjectMesh(geo, this->objectId, topName, which, nullptr, true) != ErrorCode::SUCCESS) {
             std::cerr << "Error: Unable to write out object mesh." << std::endl;
             return ErrorCode::BAD_GEO;
         }
@@ -1186,7 +1399,7 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
         }
         LOG_DEBUG(this->debug, "Writing object " << thisObjectId << " (" << part.name << ") with "
             << part.prims.size() << " primitives");
-        if (this->write3mfObjectMesh(geo, thisObjectId, part.name, &part.prims) != ErrorCode::SUCCESS) {
+        if (this->write3mfObjectMesh(geo, thisObjectId, part.name, &part.prims, nullptr, true) != ErrorCode::SUCCESS) {
             std::cerr << "Error: Unable to write out the mesh for object " << part.name << "." << std::endl;
             return ErrorCode::BAD_GEO;
         }
@@ -1218,6 +1431,27 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
             return myError;
         }
         items.push_back({levelSetId, SOP_Save3mf::TRANSFORM_TRIVIAL});
+    }
+    // Colors only apply to objects in the input's own coordinates: an instanced (packed) object's mesh is in the
+    // packed geometry's coordinates, and every placement of it shares one color.
+    for (const ColorPart &part : this->colorParts) {
+        if (!part.used && part.fileId > 0) {
+            bool packed = false;
+            for (const PackedGeo &g : geos) {
+                packed = packed || g.fileId == part.fileId;
+            }
+            this->saveWarning("The color volume '" + part.volumeName + "' colors object " + std::to_string(part.fileId)
+                + (packed ? std::string(", which is an instanced (packed) object. Volumetric color can only be "
+                    "written for objects that aren't packed, so it wasn't used.")
+                          : std::string(", but there's no such object (mesh or level set), so it wasn't used.")));
+        } else if (!part.used) {
+            this->saveWarning("The color volume '" + part.volumeName + "' colors every object (object id 0), but "
+                "there are no objects it can color (meshes not inside packed primitives, or level sets).");
+        }
+    }
+    if (!this->colorParts.empty() && !geos.empty()) {
+        this->saveWarning("Volumetric color isn't written for instanced (packed) objects, since every placement of "
+            "an instance shares one mesh. Unpack them to color them.");
     }
     if (items.empty()) {
         this->saveError("There's no geometry to save.");
@@ -1264,6 +1498,8 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
 // they use, renumbered from 0 since each 3mf object numbers its own vertices. Colors and texture
 // coordinates are looked up by the primitive's index in the whole input, so they need no renumbering.
 //
+// With volumeColor, the mesh refers to the volumetric color for its object id, if there is one (colorDataFor()).
+//
 // If xform is given, the points are written transformed by it (used for mirrored packed instances, which are
 // written as objects of their own). A transform with a negative determinant turns the mesh inside out, so
 // then the winding is reversed as well.
@@ -1272,7 +1508,7 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
 //
 SOP_Save3mf::ErrorCode
 SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::string& objName,
-    const std::vector<GA_Offset>* prims, const UT_Matrix4D* xform) {
+    const std::vector<GA_Offset>* prims, const UT_Matrix4D* xform, bool volumeColor) {
     LOG_DEBUG(this->debug, "Entering write3mfObjectMesh");
 
     // The winding to write: Flip Normals, reversed again for a mirroring transform. Texture coordinate
@@ -1312,7 +1548,13 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
     this->modelOutput.append(std::to_string(this->defaultColorResource));
     this->modelOutput.append("\" pindex=\"0\" p:UUID=\"" + uuid_str + "\">\n");
 
-    this->modelOutput.append(" <mesh>\n");
+    // Volumetric color, for an object in the input's own coordinates (volumeColor) that a color volume colors
+    const int volumeDataId = volumeColor ? this->colorDataFor(objId) : 0;
+    if (volumeDataId > 0) {
+        this->modelOutput.append(" <mesh v:volumeid=\"" + std::to_string(volumeDataId) + "\">\n");
+    } else {
+        this->modelOutput.append(" <mesh>\n");
+    }
 
     // write all the vertices (that's in 3mf lingo. They are points in Houdini lingo)
     this->modelOutput.append("  <vertices>\n");
@@ -2096,19 +2338,67 @@ SOP_Save3mf::writeMirrored(const GU_Detail* work, std::vector<PackedGeo>& geos, 
 
 
 //
-// Find the volume primitives (VDBs and Houdini volumes) of the input. Every one goes in volumePrims, since none of
-// them is written as part of a mesh. Those whose name attribute matches Level Set Volumes become levelsets, in the
-// order they appear, each to be written as a level set object; the rest are left out, with a warning.
+// Read the Volumes list into volumeEntries.
 //
-// A level set object's id and name follow the same rules as a mesh object's: the Object Attribute's value on the
-// volume primitive (if it's an integer attribute) is its id, and the Mesh Name parameter, or else the volume
-// primitive's mesh_name attribute, its name. One difference: an id of 0 means "number it automatically", since
-// merging a volume with geometry that has object_id gives the volume 0. A negative id is an error.
+void
+SOP_Save3mf::gatherVolumeEntries(fpreal t) {
+    this->volumeEntries.clear();
+    const int n = static_cast<int>(this->evalInt("volumes", 0, t));
+    for (int i = 1; i <= n; ++i) {
+        int instance = i;
+        UT_String pattern;
+        this->evalStringInst("volumeName#", &instance, pattern, 0, t);
+        const int role = static_cast<int>(this->evalIntInst("volumeRole#", &instance, 0, t));
+        VolumeEntry entry;
+        entry.pattern = pattern.toStdString();
+        entry.role = (role == 1) ? VolumeRole::COLOR : VolumeRole::LEVELSET;
+        this->volumeEntries.push_back(entry);
+    }
+}
+
+
+//
+// The id of the <v:volumedata> holding the color for the object objId: a color volume whose object id is objId,
+// or else one whose object id is 0 (every object). 0 if there's none. Marks the color as used.
+//
+int
+SOP_Save3mf::colorDataFor(int objId) {
+    for (ColorPart &part : this->colorParts) {
+        if (part.fileId > 0 && part.fileId == objId && part.volumeDataId > 0) {
+            part.used = true;
+            return part.volumeDataId;
+        }
+    }
+    for (ColorPart &part : this->colorParts) {
+        if (part.fileId == 0 && part.volumeDataId > 0) {
+            part.used = true;
+            return part.volumeDataId;
+        }
+    }
+    return 0;
+}
+
+
+//
+// Find the volume primitives (VDBs and Houdini volumes) of the input. Every one goes in volumePrims, since none of
+// them is written as part of a mesh. Each is matched against the Volumes list, entry by entry, the first match
+// deciding:
+//   Level Set: a scalar volume whose name matches becomes a LevelSetPart, written as a level set object.
+//   Color:     a vector volume (a VDB) whose name matches, or three scalar volumes whose names are a matching
+//              name plus .x, .y and .z (or .r, .g and .b), become a ColorPart (in colorParts).
+// Volumes that match no entry are left out, with a warning.
+//
+// Ids follow the same rules as mesh objects: the Object Attribute's value on the volume primitive (if it's an
+// integer attribute). For a level set it's the object's id; for a color, the id of the object it colors. 0 means
+// "number it automatically" for a level set (merging a volume with geometry that has object_id gives the volume 0),
+// and "every object" for a color. A negative id is an error. A level set's name is the Mesh Name parameter, or else
+// the volume primitive's mesh_name attribute.
 //
 SOP_Save3mf::ErrorCode
 SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& levelsets, std::vector<GA_Offset>& volumePrims) {
     levelsets.clear();
     volumePrims.clear();
+    this->colorParts.clear();
 
     GA_ROHandleS name_h(gdp, GA_ATTRIB_PRIMITIVE, "name");
     GA_ROHandleS meshName_h(gdp, GA_ATTRIB_PRIMITIVE, "mesh_name");
@@ -2119,6 +2409,29 @@ SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& leve
         idInt_h.bind(gdp, GA_ATTRIB_PRIMITIVE, this->objectAttrib.c_str());
     }
     const bool intIds = idInt_h.isValid() && !idStr_h.isValid();
+    auto stringOf = [](const GA_ROHandleS& h, GA_Offset off) -> std::string {
+        if (!h.isValid()) {
+            return std::string();
+        }
+        const UT_StringHolder &s = h.get(off);
+        return s.isstring() ? s.toStdString() : std::string();
+    };
+
+    // The id on a volume primitive; false (with an error on the node) if it's negative
+    auto idOf = [&](GA_Offset off, const std::string& what, int& id) -> bool {
+        id = intIds ? static_cast<int>(idInt_h.get(off)) : 0;
+        if (id < 0) {
+            this->saveError("The '" + this->objectAttrib + "' attribute is " + std::to_string(id) + " on " + what
+                + " (primitive " + std::to_string(gdp->primitiveIndex(off)) + "), but 3mf object ids must be 1 or "
+                "greater. Set it to 1 or more, or to 0.");
+            return false;
+        }
+        return true;
+    };
+
+    // Colors made of three scalar volumes, collected by name and id: the volumes for x, y and z
+    std::map<std::pair<std::string, int>, std::array<GA_Offset, 3>> triplets;
+    std::vector<std::pair<std::string, int>> tripletOrder;
 
     std::vector<std::string> ignored;   // names of the volumes left out, each once
     bool meshNameIgnored = false;       // a mesh_name attribute set aside because Mesh Name is set
@@ -2129,53 +2442,122 @@ SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& leve
         }
         volumePrims.push_back(*it);
 
-        std::string volumeName;
-        if (name_h.isValid()) {
-            const UT_StringHolder &n = name_h.get(*it);
-            if (n.isstring()) {
-                volumeName = n.toStdString();
+        const std::string volumeName = stringOf(name_h, *it);
+        const GEO_PrimVDB* vdb = dynamic_cast<const GEO_PrimVDB*>(prim);
+        const int tupleSize = vdb ? vdb->getTupleSize() : 1;
+        // A scalar volume that's one component of a vector: its name without the .x/.y/.z (or .r/.g/.b)
+        std::string baseName;
+        int component = -1;
+        if (volumeName.size() > 2 && volumeName[volumeName.size() - 2] == '.') {
+            const char c = volumeName.back();
+            component = (c == 'x' || c == 'r') ? 0 : (c == 'y' || c == 'g') ? 1 : (c == 'z' || c == 'b') ? 2 : -1;
+            if (component >= 0) {
+                baseName = volumeName.substr(0, volumeName.size() - 2);
             }
         }
-        if (!namePatternMatch(this->levelsetVolumes, volumeName)) {
+
+        bool matched = false;
+        for (const VolumeEntry &entry : this->volumeEntries) {
+            if (entry.role == VolumeRole::LEVELSET) {
+                if (!namePatternMatch(entry.pattern, volumeName)) {
+                    continue;
+                }
+                LevelSetPart part;
+                part.prim = *it;
+                part.volumeName = volumeName;
+                if (!idOf(*it, "the level set volume '" + volumeName + "'", part.fileId)) {
+                    return ErrorCode::BAD_GEO;
+                }
+                const std::string attrName = stringOf(meshName_h, *it);
+                if (!this->mesh.empty()) {
+                    part.name = this->mesh;
+                    meshNameIgnored = meshNameIgnored || !attrName.empty();
+                } else {
+                    part.name = attrName;
+                }
+                levelsets.push_back(part);
+                matched = true;
+                break;
+            }
+            // Color
+            if (tupleSize == 3 && namePatternMatch(entry.pattern, volumeName)) {
+                ColorPart part;
+                part.prims.push_back(*it);
+                part.volumeName = volumeName;
+                if (!idOf(*it, "the color volume '" + volumeName + "'", part.fileId)) {
+                    return ErrorCode::BAD_GEO;
+                }
+                this->colorParts.push_back(part);
+                matched = true;
+                break;
+            }
+            if (tupleSize == 1 && component >= 0 && namePatternMatch(entry.pattern, baseName)) {
+                int id = 0;
+                if (!idOf(*it, "the color volume '" + volumeName + "'", id)) {
+                    return ErrorCode::BAD_GEO;
+                }
+                const auto key = std::make_pair(baseName, id);
+                auto found = triplets.find(key);
+                if (found == triplets.end()) {
+                    found = triplets.emplace(key, std::array<GA_Offset, 3>{GA_INVALID_OFFSET, GA_INVALID_OFFSET,
+                                                                           GA_INVALID_OFFSET}).first;
+                    tripletOrder.push_back(key);
+                }
+                if (found->second[component] != GA_INVALID_OFFSET) {
+                    this->saveError("There are two color volumes named '" + volumeName + "' for object id "
+                        + std::to_string(id) + ".");
+                    return ErrorCode::BAD_GEO;
+                }
+                found->second[component] = *it;
+                matched = true;
+                break;
+            }
+            if (namePatternMatch(entry.pattern, volumeName)) {
+                this->saveError("The volume '" + volumeName + "' matches a Color entry, but a color needs a vector "
+                    "volume, or three volumes named like '" + volumeName + ".x', '" + volumeName + ".y' and '"
+                    + volumeName + ".z'.");
+                return ErrorCode::BAD_GEO;
+            }
+        }
+        if (!matched) {
             const std::string shown = volumeName.empty() ? std::string("(unnamed)") : volumeName;
             if (std::find(ignored.begin(), ignored.end(), shown) == ignored.end()) {
                 ignored.push_back(shown);
             }
-            continue;
         }
+    }
 
-        LevelSetPart part;
-        part.prim = *it;
-        part.volumeName = volumeName;
-        if (intIds) {
-            int value = idInt_h.get(*it);
-            if (value < 0) {
-                std::string message = "The '" + this->objectAttrib + "' attribute is " + std::to_string(value)
-                    + " on the level set volume '" + volumeName + "' (primitive " + std::to_string(gdp->primitiveIndex(*it))
-                    + "), but 3mf object ids must be 1 or greater. Set it to 1 or more, or to 0 to have the level set "
-                    "numbered automatically.";
-                std::cerr << "Error: " << message << std::endl;
-                this->saveError(message);
+    for (const auto &key : tripletOrder) {
+        const std::array<GA_Offset, 3> &offs = triplets[key];
+        static const char* const axisNames[3] = {".x", ".y", ".z"};
+        for (int c = 0; c < 3; ++c) {
+            if (offs[c] == GA_INVALID_OFFSET) {
+                this->saveError("The color '" + key.first + "' (object id " + std::to_string(key.second) + ") is "
+                    "missing its " + axisNames[c] + " volume: a color made of separate volumes needs all three.");
                 return ErrorCode::BAD_GEO;
             }
-            part.fileId = value; // 0: automatic
         }
-        std::string attrName;
-        if (meshName_h.isValid()) {
-            const UT_StringHolder &n = meshName_h.get(*it);
-            if (n.isstring()) {
-                attrName = n.toStdString();
+        ColorPart part;
+        part.prims.assign(offs.begin(), offs.end());
+        part.volumeName = key.first;
+        part.fileId = key.second;
+        this->colorParts.push_back(part);
+    }
+
+    // One color per object: 3mf volume data holds a single color
+    {
+        std::map<int, std::string> seen;
+        for (const ColorPart &part : this->colorParts) {
+            auto found = seen.find(part.fileId);
+            if (found != seen.end()) {
+                this->saveError("The color volumes '" + found->second + "' and '" + part.volumeName + "' both color "
+                    + (part.fileId == 0 ? std::string("every object (object id 0)")
+                                        : "object " + std::to_string(part.fileId))
+                    + ", but an object can have only one volumetric color.");
+                return ErrorCode::BAD_GEO;
             }
+            seen[part.fileId] = part.volumeName;
         }
-        if (!this->mesh.empty()) {
-            part.name = this->mesh;
-            if (!attrName.empty()) {
-                meshNameIgnored = true;
-            }
-        } else {
-            part.name = attrName;
-        }
-        levelsets.push_back(part);
     }
 
     if (meshNameIgnored) {
@@ -2186,29 +2568,46 @@ SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& leve
         for (const std::string &name : ignored) {
             list += (list.empty() ? "" : ", ") + name;
         }
-        this->saveWarning("The input has volumes that don't match Level Set Volumes, so they weren't written: "
-            + list + ".");
+        this->saveWarning("The input has volumes that don't match any entry of the Volumes list, so they weren't "
+            "written: " + list + ".");
     }
-    LOG_DEBUG(this->debug, "Found " << volumePrims.size() << " volume(s), " << levelsets.size() << " of them level sets");
+    LOG_DEBUG(this->debug, "Found " << volumePrims.size() << " volume(s): " << levelsets.size() << " level set(s), "
+        << this->colorParts.size() << " color(s)");
     return ErrorCode::SUCCESS;
 }
 
 
 //
-// Write the volume primitive of part as a level set object (3mf Volumetric Extension): an image stack of its
-// voxels, a function that reads it, a box mesh bounding it, and the object itself. objId is the object's id.
+// Write an <v:image3d> holding the image sheets sheets (paths inside the package, without the leading slash).
 //
-// The values are written on the volume's own voxels: for a Houdini volume all of them, for a VDB its active
-// voxels plus one voxel all round (so the surface never touches the edge of the image stack, and the values beyond
-// it, which "clamp" tiling repeats, are on the outside). Each sheet of the stack is one PNG, one voxel thick, sheet
-// 0 at the bottom (lowest index in the volume's third axis). In each sheet, columns follow the volume's first
-// axis and rows its second, with row 0 at the top, as in all 3mf images.
+void
+SOP_Save3mf::writeImageStack(int imageId, const std::string& name, const int count[3],
+                             const std::vector<std::string>& sheets) {
+    this->modelOutput.append("<v:image3d id=\"" + std::to_string(imageId) + "\""
+        + (name.empty() ? std::string() : " name=\"" + xmlEscape(name) + "\"") + ">\n");
+    this->modelOutput.append(" <v:imagestack rowcount=\"" + std::to_string(count[1]) + "\" columncount=\""
+        + std::to_string(count[0]) + "\" sheetcount=\"" + std::to_string(count[2]) + "\">\n");
+    for (const std::string &sheet : sheets) {
+        this->modelOutput.append("  <v:imagesheet path=\"/" + sheet + "\"/>\n");
+    }
+    this->modelOutput.append(" </v:imagestack>\n");
+    this->modelOutput.append("</v:image3d>\n");
+}
+
+
+//
+// Write the volume primitive of part as a level set object (3mf Volumetric Extension): an image stack of its
+// voxels, a function that reads it, a box mesh bounding it, and the object itself. objId is the object's id. If a
+// color volume colors this object (colorDataFor()), the level set refers to its volume data.
+//
+// The voxels are those findVoxelGrid() picks. Each sheet of the stack is one PNG, one voxel thick, sheet 0 at the
+// bottom (lowest index in the volume's third axis). In each sheet, columns follow the volume's first axis and rows
+// its second, with row 0 at the top, as in all 3mf images (Volumetric Extension, Figure 3-1).
 //
 // The PNG samples run from 0 to 1, mapped onto [vmin, vmax]: the volume's lowest and highest values, or with
-// Distance Range set, -range to +range (values outside it are clamped). The function's valueoffset and
-// valuescale turn them back into distances. The level set's transform maps the object's coordinates onto the
-// stack's UVW coordinates, 0 to 1 across the whole stack from outer edge to outer edge (so voxel i's center is at
-// (i + 0.5) / count), which places the level set where the volume is with no transform on its build item.
+// Distance Range set, -range to +range (values outside it are clamped). The function's valueoffset and valuescale
+// turn them back into distances. The level set's transform maps the object's coordinates onto the stack's UVW
+// coordinates, which places it where the volume is with no transform on its build item.
 //
 SOP_Save3mf::ErrorCode
 SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& objId) {
@@ -2217,11 +2616,6 @@ SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& 
         : part.volumeName) + "'";
     const GA_Primitive* prim = gdp->getPrimitive(part.prim);
     const GEO_PrimVDB* vdb = dynamic_cast<const GEO_PrimVDB*>(prim);
-    const GEO_PrimVolume* vol = vdb ? nullptr : dynamic_cast<const GEO_PrimVolume*>(prim);
-    if (!vdb && !vol) {
-        this->saveError(what + " isn't a volume.");
-        return ErrorCode::BAD_GEO;
-    }
     if (vdb && vdb->getTupleSize() != 1) {
         this->saveError(what + " holds vectors, but a level set needs one distance per voxel. Choose a scalar "
             "signed distance volume (e.g. from VDB from Polygons).");
@@ -2231,123 +2625,15 @@ SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& 
         this->saveWarning(what + " isn't marked as a signed distance field (its VDB class isn't level set). It was "
             "written as one anyway: negative values inside, zero on the surface, positive outside.");
     }
-
-    auto valueAt = [&](int i, int j, int k) -> double {
-        return vdb ? static_cast<double>(vdb->getValueAtIndexF(i, j, k))
-                   : static_cast<double>(vol->getValueAtIndex(i, j, k));
-    };
-    auto posAt = [&](int i, int j, int k) -> UT_Vector3D {
-        UT_Vector3 p;
-        if (vdb) {
-            vdb->indexToPos(i, j, k, p);
-        } else {
-            vol->indexToPos(i, j, k, p);
-        }
-        return UT_Vector3D(p);
-    };
-    // The volume's voxel axes at the voxel (i, j, k): the steps in position from one voxel to the next, as the
-    // rows of a matrix, so that position = origin + (index offset) * matrix with Houdini's row vectors.
-    auto axesAt = [&](int i, int j, int k, UT_Vector3D& origin, UT_Matrix3D& axes) {
-        origin = posAt(i, j, k);
-        const UT_Vector3D steps[3] = {posAt(i + 1, j, k) - origin, posAt(i, j + 1, k) - origin,
-                                      posAt(i, j, k + 1) - origin};
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                axes(r, c) = steps[r][c];
-            }
-        }
-    };
-
-    // The voxels to write: index lo to lo + count - 1 on each axis
-    int lo[3] = {0, 0, 0};
-    int count[3] = {0, 0, 0};
-    if (vol) {
-        vol->getRes(count[0], count[1], count[2]);
-    } else {
-        UT_BoundingBox bbox;
-        vdb->getBBox(&bbox);
-        if (!bbox.isValid()) {
-            this->saveError(what + " is empty (it has no active voxels), so there's no shape to write.");
-            return ErrorCode::BAD_GEO;
-        }
-        UT_Vector3D origin;
-        UT_Matrix3D axes;
-        axesAt(0, 0, 0, origin, axes);
-        if (std::abs(axes.determinant()) < 1e-30) {
-            this->saveError(what + " has a transform that flattens it, so its voxels can't be written.");
-            return ErrorCode::BAD_GEO;
-        }
-        UT_Matrix3D toIndex = axes;
-        toIndex.invert();
-        double minIdx[3] = {1e300, 1e300, 1e300};
-        double maxIdx[3] = {-1e300, -1e300, -1e300};
-        for (int corner = 0; corner < 8; ++corner) {
-            const UT_Vector3D p((corner & 1) ? bbox.xmax() : bbox.xmin(), (corner & 2) ? bbox.ymax() : bbox.ymin(),
-                                (corner & 4) ? bbox.zmax() : bbox.zmin());
-            const UT_Vector3D index = (p - origin) * toIndex;
-            for (int a = 0; a < 3; ++a) {
-                minIdx[a] = std::min(minIdx[a], index[a]);
-                maxIdx[a] = std::max(maxIdx[a], index[a]);
-            }
-        }
-        for (int a = 0; a < 3; ++a) {
-            // One voxel more all round, so the outermost voxels are outside the shape
-            lo[a] = static_cast<int>(std::floor(minIdx[a] + 1e-6)) - 1;
-            const int hi = static_cast<int>(std::ceil(maxIdx[a] - 1e-6)) + 1;
-            count[a] = hi - lo[a] + 1;
-        }
-    }
-    if (count[0] < 1 || count[1] < 1 || count[2] < 1) {
-        this->saveError(what + " has no voxels, so there's no shape to write.");
+    VoxelGrid grid;
+    const std::string problem = findVoxelGrid(prim, grid);
+    if (!problem.empty()) {
+        this->saveError(what + problem);
         return ErrorCode::BAD_GEO;
     }
-
-    // Where the voxels are. Each axis is measured across the whole volume, first voxel to last, divided by the
-    // number of steps: positions come as single-precision floats, so a one-voxel step is only good to about a
-    // millionth of a millimeter, an error that grows a few hundred times over the width of the volume. 3mf can only
-    // map the stack with an affine transform, so check that this one is affine (a frustum-shaped volume, as some
-    // camera tools make, isn't) at the far corner and the center, allowing for float rounding.
-    UT_Vector3D origin = posAt(lo[0], lo[1], lo[2]);
-    UT_Matrix3D axes;
-    for (int a = 0; a < 3; ++a) {
-        int end[3] = {lo[0], lo[1], lo[2]};
-        UT_Vector3D step;
-        if (count[a] > 1) {
-            end[a] = lo[a] + count[a] - 1;
-            step = (posAt(end[0], end[1], end[2]) - origin) / static_cast<double>(count[a] - 1);
-        } else {
-            end[a] = lo[a] + 1;
-            step = posAt(end[0], end[1], end[2]) - origin;
-        }
-        for (int c = 0; c < 3; ++c) {
-            axes(a, c) = step[c];
-        }
-    }
-    const double axisDet = axes.determinant();
-    double voxelSize = 1e300;
-    for (int r = 0; r < 3; ++r) {
-        voxelSize = std::min(voxelSize, UT_Vector3D(axes(r, 0), axes(r, 1), axes(r, 2)).length());
-    }
-    if (std::abs(axisDet) < 1e-30 || voxelSize <= 0.0) {
-        this->saveError(what + " has a transform that flattens it, so its voxels can't be written.");
-        return ErrorCode::BAD_GEO;
-    }
-    {
-        const int far[3] = {lo[0] + count[0] - 1, lo[1] + count[1] - 1, lo[2] + count[2] - 1};
-        const int mid[3] = {lo[0] + count[0] / 2, lo[1] + count[1] / 2, lo[2] + count[2] / 2};
-        const UT_Vector3D farPos = posAt(far[0], far[1], far[2]);
-        // A thousandth of a voxel, or float rounding at these distances from the origin, whichever is larger
-        const double tolerance = std::max(1e-3 * voxelSize, 1e-5 * (origin.length() + farPos.length()));
-        auto offAffine = [&](const int idx[3], const UT_Vector3D& actual) {
-            const UT_Vector3D offset(idx[0] - lo[0], idx[1] - lo[1], idx[2] - lo[2]);
-            return (actual - (origin + offset * axes)).length() > tolerance;
-        };
-        if (offAffine(far, farPos) || offAffine(mid, posAt(mid[0], mid[1], mid[2]))) {
-            this->saveError(what + " has voxels that aren't evenly spaced (a frustum or other non-linear "
-                "transform), which a 3mf level set can't describe. Resample it first, e.g. with a VDB Resample SOP.");
-            return ErrorCode::BAD_GEO;
-        }
-    }
+    const int* lo = grid.lo;
+    const int* count = grid.count;
+    auto valueAt = [&](int i, int j, int k) -> double { return voxelValue(prim, i, j, k); };
 
     UT_AutoInterrupt progress(("Writing level set " + part.volumeName).c_str());
 
@@ -2357,10 +2643,10 @@ SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& 
     if (this->distanceRange > 0.0) {
         vmin = -this->distanceRange;
         vmax = this->distanceRange;
-        if (this->distanceRange < 2.0 * voxelSize) {
+        if (this->distanceRange < 2.0 * grid.voxelSize) {
             this->saveWarning("Distance Range (" + numberString(this->distanceRange) + ") is less than two voxel "
-                "sizes of " + what + " (voxel size " + numberString(voxelSize) + "), so its surface may come out lumpy. "
-                "3 to 5 voxel sizes is safe.");
+                "sizes of " + what + " (voxel size " + numberString(grid.voxelSize) + "), so its surface may come "
+                "out lumpy. 3 to 5 voxel sizes is safe.");
         }
     } else {
         vmin = 1e300;
@@ -2424,7 +2710,7 @@ SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& 
         }
         std::stringstream sheetName;
         sheetName << folder << "sheet" << std::setfill('0') << std::setw(digits) << k << ".png";
-        if (!writeGrayPNG(this->tmpDir + sheetName.str(), count[0], count[1], this->volumeBitDepth, samples)) {
+        if (!writePNG(this->tmpDir + sheetName.str(), count[0], count[1], 1, this->volumeBitDepth, samples)) {
             this->saveError("Couldn't write the image " + this->tmpDir + sheetName.str() + " for " + what + ".");
             return ErrorCode::FILE_FAILURE;
         }
@@ -2439,32 +2725,12 @@ SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& 
             "object fills its whole box.");
     }
 
-    // The stack's UVW coordinates to object coordinates: position = (u, v, w, 1) * stackToObject, with u from 0
-    // to 1 across all count[0] voxels (outer edge to outer edge) and so on. The level set needs the inverse.
-    UT_Matrix4D stackToObject;
-    stackToObject.identity();
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) {
-            stackToObject(r, c) = axes(r, c) * count[r];
-        }
-    }
-    for (int c = 0; c < 3; ++c) {
-        stackToObject(3, c) = origin[c] - 0.5 * (axes(0, c) + axes(1, c) + axes(2, c));
-    }
-    UT_Matrix4D objectToStack = stackToObject;
+    const UT_Matrix4D toObject = stackToObject(grid);
+    UT_Matrix4D objectToStack = toObject;
     objectToStack.invert();
 
     // <v:image3d> and the function that samples it
-    const std::string displayName = part.volumeName.empty() ? std::string()
-        : " name=\"" + xmlEscape(part.volumeName) + "\"";
-    this->modelOutput.append("<v:image3d id=\"" + std::to_string(imageId) + "\"" + displayName + ">\n");
-    this->modelOutput.append(" <v:imagestack rowcount=\"" + std::to_string(count[1]) + "\" columncount=\""
-        + std::to_string(count[0]) + "\" sheetcount=\"" + std::to_string(count[2]) + "\">\n");
-    for (const std::string &sheet : sheets) {
-        this->modelOutput.append("  <v:imagesheet path=\"/" + sheet + "\"/>\n");
-    }
-    this->modelOutput.append(" </v:imagestack>\n");
-    this->modelOutput.append("</v:image3d>\n");
+    this->writeImageStack(imageId, part.volumeName, count, sheets);
     this->modelOutput.append("<v:functionfromimage3d id=\"" + std::to_string(functionId) + "\""
         + (part.volumeName.empty() ? std::string() : " displayname=\"" + xmlEscape(part.volumeName) + "\"")
         + " image3did=\"" + std::to_string(imageId) + "\" filter=\"linear\" valueoffset=\"" + numberString(vmin)
@@ -2481,13 +2747,13 @@ SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& 
         {0, 4, 6}, {0, 6, 2},   // u = 0
         {1, 3, 7}, {1, 7, 5},   // u = 1
     };
-    const bool mirrored = axisDet < 0.0; // a mirroring transform turns the box inside out
+    const bool mirrored = grid.axes.determinant() < 0.0; // a mirroring transform turns the box inside out
     this->modelOutput.append("<object id=\"" + std::to_string(boxId) + "\" type=\"model\" p:UUID=\""
         + generatePseudoUUID() + "\">\n");
     this->modelOutput.append(" <mesh>\n  <vertices>\n");
     for (int corner = 0; corner < 8; ++corner) {
         const UT_Vector3D uvw((corner & 1) ? 1.0 : 0.0, (corner & 2) ? 1.0 : 0.0, (corner & 4) ? 1.0 : 0.0);
-        const UT_Vector3D p = uvw * stackToObject;
+        const UT_Vector3D p = uvw * toObject;
         this->modelOutput.append("    <vertex x=\"" + numberString(p[0]) + "\" y=\"" + numberString(p[1]) + "\" z=\""
             + numberString(p[2]) + "\"/>\n");
     }
@@ -2502,16 +2768,145 @@ SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& 
     this->modelOutput.append("  </triangles>\n </mesh>\n</object>\n");
 
     // The level set object. Undefined values count as the highest stored value: outside.
+    const int volumeDataId = this->colorDataFor(objId);
     this->modelOutput.append("<object id=\"" + std::to_string(objId) + "\"" + nameAttribute(part.name)
         + " type=\"model\" p:UUID=\"" + generatePseudoUUID() + "\">\n");
     this->modelOutput.append(" <v:levelset functionid=\"" + std::to_string(functionId) + "\" channel=\"red\""
-        + " transform=\"" + transformString(objectToStack) + "\" minfeaturesize=\"" + numberString(voxelSize)
+        + " transform=\"" + transformString(objectToStack) + "\" minfeaturesize=\"" + numberString(grid.voxelSize)
         + "\" meshid=\"" + std::to_string(boxId) + "\" meshbboxonly=\"true\" fallbackvalue=\"" + numberString(vmax)
-        + "\"/>\n");
+        + "\"" + (volumeDataId > 0 ? " volumeid=\"" + std::to_string(volumeDataId) + "\"" : std::string())
+        + "/>\n");
     this->modelOutput.append("</object>\n");
 
     LOG_DEBUG(this->debug, "Wrote level set object " << objId << " from volume '" << part.volumeName << "': "
         << count[0] << " x " << count[1] << " x " << count[2] << " voxels, values " << vmin << " to " << vmax);
+    return ErrorCode::SUCCESS;
+}
+
+
+//
+// Write the color volume(s) of part as volumetric color (3mf Volumetric Extension): an RGB image stack of its
+// voxels, a function that reads it, and a <v:volumedata> holding a <v:color> that uses it, whose id goes in
+// part.volumeDataId for the objects it colors to refer to.
+//
+// The voxels and the layout of the stack are as for level sets (writeLevelSet()); a color made of three volumes
+// needs them to have the same voxels. The 3mf Volumetric Extension takes volumetric color as linear sRGB, which is
+// what Houdini's Cd is, so the values are written as they are (Convert sRGB doesn't apply), clamped to 0 to 1.
+// The transform maps object coordinates to the stack, so it's right for objects whose coordinates are the input's
+// own: meshes not inside packed primitives, and level sets.
+//
+SOP_Save3mf::ErrorCode
+SOP_Save3mf::writeColorVolume(const GU_Detail* gdp, ColorPart& part) {
+    const std::string what = "The color volume '" + (part.volumeName.empty() ? std::string("(unnamed)")
+        : part.volumeName) + "'";
+    std::vector<const GA_Primitive*> prims;
+    for (GA_Offset off : part.prims) {
+        prims.push_back(gdp->getPrimitive(off));
+    }
+    const GEO_PrimVDB* vectorVdb = (prims.size() == 1) ? dynamic_cast<const GEO_PrimVDB*>(prims[0]) : nullptr;
+
+    VoxelGrid grid;
+    std::string problem = findVoxelGrid(prims[0], grid);
+    if (!problem.empty()) {
+        this->saveError(what + problem);
+        return ErrorCode::BAD_GEO;
+    }
+    for (size_t c = 1; c < prims.size(); ++c) {
+        VoxelGrid other;
+        problem = findVoxelGrid(prims[c], other);
+        if (!problem.empty()) {
+            this->saveError(what + problem);
+            return ErrorCode::BAD_GEO;
+        }
+        if (!sameVoxelGrid(grid, other)) {
+            this->saveError(what + " is made of three volumes whose voxels don't line up. Make them on the same "
+                "grid, or resample them to match (e.g. with a Volume Resample SOP).");
+            return ErrorCode::BAD_GEO;
+        }
+    }
+    const int* lo = grid.lo;
+    const int* count = grid.count;
+    auto colorAt = [&](int i, int j, int k) -> UT_Vector3D {
+        if (vectorVdb) {
+            return UT_Vector3D(vectorVdb->getValueAtIndexV3(i, j, k));
+        }
+        return UT_Vector3D(voxelValue(prims[0], i, j, k), voxelValue(prims[1], i, j, k), voxelValue(prims[2], i, j, k));
+    };
+
+    UT_AutoInterrupt progress(("Writing color " + part.volumeName).c_str());
+    const int imageId = this->resourceId++;
+    const int functionId = this->resourceId++;
+    part.volumeDataId = this->resourceId++;
+
+    const std::string folder = "3D/volumetric/" + safeFolderName(part.volumeName) + "_" + std::to_string(imageId) + "/";
+    if (!createIntermediateDirectories(this->tmpDir + folder + "sheet.png")) {
+        this->saveError("Couldn't make the folder " + this->tmpDir + folder + " for the images of " + what + ".");
+        return ErrorCode::FILE_FAILURE;
+    }
+    const int digits = std::max(4, static_cast<int>(std::to_string(count[2] - 1).size()));
+    const double maxSample = (this->volumeBitDepth == 16) ? 65535.0 : 255.0;
+    // Values within half a step of 0 or 1 (float rounding, as from primuv() blending point colors) store the same
+    // as 0 or 1, so only values further out are reported as clamped.
+    const double tolerance = 0.5 / maxSample;
+    bool clamped = false;
+    double lowest = 0.0;
+    double highest = 1.0;
+    std::vector<std::string> sheets;
+    std::vector<uint16_t> samples(static_cast<size_t>(count[0]) * count[1] * 3);
+    for (int k = 0; k < count[2]; ++k) {
+        if (progress.wasInterrupted()) {
+            this->saveError("The save was interrupted.");
+            return ErrorCode::BAD_GEO;
+        }
+        for (int row = 0; row < count[1]; ++row) {
+            const int j = count[1] - 1 - row; // row 0 is the top of the image: the highest v
+            for (int i = 0; i < count[0]; ++i) {
+                const UT_Vector3D cd = colorAt(lo[0] + i, lo[1] + j, lo[2] + k);
+                for (int c = 0; c < 3; ++c) {
+                    double v = cd[c];
+                    if (!(v == v)) {
+                        v = 0.0; // NaN
+                    }
+                    if (v < -tolerance || v > 1.0 + tolerance) {
+                        clamped = true;
+                        lowest = std::min(lowest, v);
+                        highest = std::max(highest, v);
+                    }
+                    v = std::min(1.0, std::max(0.0, v));
+                    samples[(static_cast<size_t>(row) * count[0] + i) * 3 + c]
+                        = static_cast<uint16_t>(std::floor(v * maxSample + 0.5));
+                }
+            }
+        }
+        std::stringstream sheetName;
+        sheetName << folder << "sheet" << std::setfill('0') << std::setw(digits) << k << ".png";
+        if (!writePNG(this->tmpDir + sheetName.str(), count[0], count[1], 3, this->volumeBitDepth, samples)) {
+            this->saveError("Couldn't write the image " + this->tmpDir + sheetName.str() + " for " + what + ".");
+            return ErrorCode::FILE_FAILURE;
+        }
+        sheets.push_back(sheetName.str());
+        this->volumeSheets.push_back(sheetName.str());
+    }
+    if (clamped) {
+        this->saveWarning(what + " has values from " + numberString(lowest) + " to " + numberString(highest)
+            + ", which were clamped to 0 to 1: 3mf volumetric colors run from 0 to 1.");
+    }
+
+    UT_Matrix4D objectToStack = stackToObject(grid);
+    objectToStack.invert();
+    this->writeImageStack(imageId, part.volumeName, count, sheets);
+    this->modelOutput.append("<v:functionfromimage3d id=\"" + std::to_string(functionId) + "\""
+        + (part.volumeName.empty() ? std::string() : " displayname=\"" + xmlEscape(part.volumeName) + "\"")
+        + " image3did=\"" + std::to_string(imageId) + "\" filter=\"linear\" valueoffset=\"0\" valuescale=\"1\""
+        + " tilestyleu=\"clamp\" tilestylev=\"clamp\" tilestylew=\"clamp\"/>\n");
+    this->modelOutput.append("<v:volumedata id=\"" + std::to_string(part.volumeDataId) + "\">\n");
+    this->modelOutput.append(" <v:color functionid=\"" + std::to_string(functionId) + "\" channel=\"color\""
+        + " transform=\"" + transformString(objectToStack) + "\" minfeaturesize=\"" + numberString(grid.voxelSize)
+        + "\"/>\n");
+    this->modelOutput.append("</v:volumedata>\n");
+
+    LOG_DEBUG(this->debug, "Wrote color volume '" << part.volumeName << "' as volume data " << part.volumeDataId
+        << ": " << count[0] << " x " << count[1] << " x " << count[2] << " voxels");
     return ErrorCode::SUCCESS;
 }
 
@@ -3162,7 +3557,8 @@ SOP_Save3mf::defaultColor(const GU_Detail* gdp) {
 // Add the header to the 3mf model.model file.
 //
 void
-SOP_Save3mf::writeHeader(bool material_ext, bool boolean_ext, bool production_ext, bool volumetric_ext) {
+SOP_Save3mf::writeHeader(bool material_ext, bool boolean_ext, bool production_ext, bool volumetric_ext,
+                         bool volumetric_required) {
 
     LOG_DEBUG(this->debug, "In writeHeader");
     this->modelOutput.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -3178,9 +3574,11 @@ SOP_Save3mf::writeHeader(bool material_ext, bool boolean_ext, bool production_ex
         this->modelOutput.append(" xmlns:p=\"http://schemas.microsoft.com/3dmanufacturing/production/2015/06\"");
     }
     if (volumetric_ext) {
-        // A file with level sets MUST mark the Volumetric Extension as required (3mf Volumetric Extension, 1.0):
-        // a consumer that doesn't understand it would otherwise leave those objects out.
         this->modelOutput.append(" xmlns:v=\"http://schemas.3mf.io/3dmanufacturing/volumetric/2022/01\"");
+    }
+    if (volumetric_ext && volumetric_required) {
+        // A file with level sets MUST mark the Volumetric Extension as required (3mf Volumetric Extension, 1):
+        // a consumer that doesn't understand it would otherwise leave those objects out.
         this->modelOutput.append(" requiredextensions=\"v\"");
     }
     this->modelOutput.append(">\n");

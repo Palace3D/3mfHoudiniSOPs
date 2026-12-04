@@ -131,8 +131,9 @@ private:
     // 3.3: Copyright, LicenseTerms, Rating and CreationDate metadata (parameters or out_* detail attributes);
     //      ModificationDate in ISO 8601 form (e.g. 2026-11-29T17:14:05-08:00); objects without a name get no
     //      name attribute; Mesh Name and File Name defaults changed (empty, and $HIP/my-model.3mf)
-    // 4.0: signed distance volumes (VDB or Houdini volumes) written as level set objects of the 3mf Volumetric
-    //      Extension ("Level Set Volumes"), with their voxels as PNG image stacks under /3D/volumetric/
+    // 4.0: volumes (VDB or Houdini volumes) named in the Volumes list written with the 3mf Volumetric Extension:
+    //      signed distance volumes as level set objects, color volumes as volumetric color of meshes and level
+    //      sets, with their voxels as PNG image stacks under /3D/volumetric/
     static constexpr const char*    EXPORTER_VERSION = "4.0";
     // Color for default object-level property, unless discovered otherwise
     static constexpr std::array<int, 3>    DEFAULT_COLOR = {0xff, 0xff, 0xff};
@@ -156,7 +157,6 @@ private:
     bool                SPLITOBJECTS(fpreal t) { return evalInt("splitObjects", 0, t); }
     bool                ALLOWPACKED(fpreal t) { return evalInt("allowPacked", 0, t); }
     void                OBJECTATTRIB(std::string& my_attrib, fpreal t) { UT_StringHolder result; evalString(result, "objectAttrib", 0, t); my_attrib = result.toStdString(); return;}
-    void                LEVELSETVOLUMES(std::string& my_names, fpreal t) { UT_StringHolder result; evalString(result, "levelsetVolumes", 0, t); my_names = result.toStdString(); return;}
     int                 VOLUMEBITDEPTH(fpreal t) { return evalInt("volumeBitDepth", 0, t) == 0 ? 8 : 16; }
     fpreal              DISTANCERANGE(fpreal t) { return evalFloat("distanceRange", 0, t); }
     std::string         filename;
@@ -177,7 +177,14 @@ private:
     bool                splitObjects = false;
     std::string         objectAttrib;
     bool                allowPacked = false;
-    std::string         levelsetVolumes;        // name pattern of the volumes to write as level sets
+    // The Volumes list: which volumes to write, and as what
+    enum class VolumeRole { LEVELSET = 0, COLOR = 1 };
+    struct VolumeEntry {
+        std::string     pattern;    // names to match, as for namePatternMatch()
+        VolumeRole      role = VolumeRole::LEVELSET;
+    };
+    std::vector<VolumeEntry>    volumeEntries;
+    void                gatherVolumeEntries(fpreal t);
     int                 volumeBitDepth = 16;    // 8 or 16 bits per voxel in the PNG image stacks
     fpreal              distanceRange = 0.0;    // 0: the volume's own range of values; otherwise +/- this
 
@@ -236,7 +243,20 @@ private:
         std::string             name;
     };
 
-    // Image sheets (PNG files) written for level sets during this save, as paths inside the package without the
+    // A color volume of the input written as volumetric color (3mf Volumetric Extension): one vector volume (a
+    // VDB) or three scalar volumes (name.x, .y and .z, or .r, .g and .b), the object id it colors (0 = every
+    // object that can have it), and once written, its <v:volumedata> id
+    struct ColorPart {
+        std::vector<GA_Offset>  prims;
+        std::string             volumeName;
+        int                     fileId = 0;
+        int                     volumeDataId = 0;
+        bool                    used = false;
+    };
+    std::vector<ColorPart>      colorParts;
+    int                         colorDataFor(int objId);
+
+    // Image sheets (PNG files) written for level sets and colors during this save, as paths inside the package without the
     // leading slash (e.g. "3D/volumetric/surface_5/sheet0000.png"). The files themselves are in tmpDir.
     std::vector<std::string>    volumeSheets;
 
@@ -324,14 +344,18 @@ private:
 
     static int              save(void *data, int index, fpreal t, const PRM_Template *tplate);
     void                    writeHeader(bool material_ext = false, bool boolean_ext = false, bool production_ext = false,
-                                bool volumetric_ext = false);
+                                bool volumetric_ext = false, bool volumetric_required = false);
     SOP_Save3mf::ErrorCode  gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& levelsets,
                                 std::vector<GA_Offset>& volumePrims);
     SOP_Save3mf::ErrorCode  writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& objId);
+    SOP_Save3mf::ErrorCode  writeColorVolume(const GU_Detail* gdp, ColorPart& part);
+    void                    writeImageStack(int imageId, const std::string& name, const int count[3],
+                                const std::vector<std::string>& sheets);
     SOP_Save3mf::ErrorCode  buildModel(const GU_Detail* gdp);
     SOP_Save3mf::ErrorCode  write3mfItem(const GU_Detail* gdp, int objectId);
     SOP_Save3mf::ErrorCode  write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::string& objName,
-                                const std::vector<GA_Offset>* prims, const UT_Matrix4D* xform = nullptr);
+                                const std::vector<GA_Offset>* prims, const UT_Matrix4D* xform = nullptr,
+                                bool volumeColor = false);
     SOP_Save3mf::ErrorCode  checkPrimitives(const GU_Detail* gdp, const std::string& where);
     SOP_Save3mf::ErrorCode  gatherObjects(const GU_Detail* gdp, const std::vector<GA_Offset>& prims,
                                 std::vector<ObjectPart>& parts);

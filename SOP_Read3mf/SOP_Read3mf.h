@@ -424,6 +424,7 @@ namespace HDK_Sample {
         void                ASSETS(std::string& my_assets, fpreal t)   { UT_StringHolder result; evalString(result, "assets", 0, t); my_assets = result.toStdString(); return;}
         bool                DEBUG(fpreal t) { return evalInt("debug", 0, t); }
         bool                PACKINSTANCES(fpreal t) { return evalInt("packInstances", 0, t); }
+        int                 MAXVOXELS(fpreal t) { return static_cast<int>(evalInt("maxVoxels", 0, t)); }
         std::string         filename;
         bool                flip = true;
         bool                overrideShader = false;
@@ -433,6 +434,7 @@ namespace HDK_Sample {
         bool                geoOnly = false;
         bool                debug = false;
         bool                packInstances = false;
+        int                 maxVoxels = 134;    // millions of voxels in one volume
         std::string         assets;
 
         // Set true in read so when cookMySop is forced to run it knows it needs to read in the 3mf file
@@ -571,9 +573,18 @@ namespace HDK_Sample {
             int             tile[3] = {0, 0, 0};        // tilestyle u, v, w: 0 wrap (default), 1 mirror, 2 clamp
         };
 
-        // key: resource id, value: the image3d or function
+        // 3mf Volumetric Extension: a <volumedata>. Only its <color> is read.
+        struct VolumeDataInfo {
+            bool            hasColor = false;
+            int             colorFunctionId = -1;
+            std::string     colorChannel;
+            UT_Matrix4      colorTransform;                 // object coordinates to the function's (UVW)
+        };
+
+        // key: resource id, value: the image3d, function or volume data
         std::unordered_map<int, Image3DData>            image3dDict;
         std::unordered_map<int, FunctionFromImageData>  functionDict;
+        std::unordered_map<int, VolumeDataInfo>         volumeDataDict;
 
         // The build items in the order the file lists them: the object each places, and its transform
         std::vector<std::pair<int, UT_Matrix4>>  buildItems;
@@ -620,6 +631,10 @@ namespace HDK_Sample {
         SOP_Read3mf::ErrorCode      handleImage3D(tinyxml2::XMLElement* element);
         SOP_Read3mf::ErrorCode      handleFunctionFromImage3D(tinyxml2::XMLElement* element);
         SOP_Read3mf::ErrorCode      handleLevelSet(tinyxml2::XMLElement* element, const int objID);
+        SOP_Read3mf::ErrorCode      handleVolumeData(tinyxml2::XMLElement* element);
+        SOP_Read3mf::ErrorCode      addColorVolumes(const int objID, const int volumeDataId, const UT_BoundingBox& box);
+        SOP_Read3mf::ErrorCode      loadImageChannels(const Image3DData& image, const std::vector<int>& channels,
+            std::vector<std::vector<float>>& stacks, const std::string& what);
         SOP_Read3mf::ErrorCode      handleVertices(tinyxml2::XMLElement* element, int& numVertices, const int objID);
         SOP_Read3mf::ErrorCode      handleTriangles(tinyxml2::XMLElement* element, int& numTriangles, const int objID);
         SOP_Read3mf::ErrorCode      handleTriangle(tinyxml2::XMLElement* element, int& numTriangles, const int objID,

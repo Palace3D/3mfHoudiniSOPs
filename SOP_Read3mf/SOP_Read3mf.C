@@ -61,6 +61,7 @@
 #include <iostream>
 #include <fstream>
 #include <sstream>
+#include <iomanip>
 #include <chrono>
 #include <ctime>
 #include <SOP/SOP_Node.h>
@@ -192,6 +193,7 @@ static PRM_Name names[] = {
     // Listed last so the indices above don't shift. The order in the parameter pane is set by myTemplateList.
     PRM_Name("convertSRGB", "Convert sRGB"), // 3mf colors are sRGB, Houdini's Cd is linear
     PRM_Name("packInstances", "Read Instances as Packed Primitives"), // Build items and components as packed primitives
+    PRM_Name("maxVoxels", "Maximum Voxels (Millions)"), // Largest volume (level set or color) to make
 };
 
 // SOP parameter defaults
@@ -203,6 +205,8 @@ static PRM_Default  convertit(1); // 3mf colors are sRGB and Houdini's Cd is lin
 static PRM_Default  debugit(0); // Turn on during development or major debugging
 static PRM_Default  timeit(0);  // Record how long it takes to read in the model
 static PRM_Default  packit(0);  // By default, unpack instances into full copies, as earlier versions did
+static PRM_Default  maxvoxelsn(134);  // about 512 x 512 x 512
+static PRM_Range    maxVoxelsRange(PRM_RANGE_RESTRICTED, 1, PRM_RANGE_UI, 1000);
 static PRM_Default  filen(0, "my-model.3mf");
 static PRM_Default  assetsn(0, SOP_Read3mf::EXTRACTFOLDER_DEFAULT.data());
 
@@ -218,6 +222,7 @@ SOP_Read3mf::myTemplateList[] = {
     PRM_Template(PRM_TOGGLE,    1, &names[2], &geo, 0, 0, 0, 0, 1, "Only read in geometry -- no color or texture."),
     PRM_Template(PRM_TOGGLE,    1, &names[3], &overrideIt, 0, 0, 0, 0, 1, "Use one shader for many textures."),
     PRM_Template(PRM_TOGGLE,    1, &names[9], &convertit, 0, 0, 0, 0, 1, "Convert the sRGB colors in the 3mf file to Houdini's linear Cd. Takes effect the next time Read is pressed."),
+    PRM_Template(PRM_INT,       1, &names[11], &maxvoxelsn, 0, &maxVoxelsRange, 0, 0, 1, "The most voxels, in millions, that Read3mf makes for one volume: a level set, or each of a color's three volumes. Each million voxels takes about 4 MB per volume, so a color (three volumes) at 134 million takes about 1.6 GB. A level set that needs more stops the read with an error; raise this if your computer has the memory. A color that needs more is read with larger voxels so it fits, with a warning. 134 (the default) is about 512 x 512 x 512. Takes effect the next time Read is pressed."),
     PRM_Template(PRM_Type(PRM_TOGGLE) | PRM_TYPE_INVISIBLE,    1, &names[4], &debugit, 0, 0, 0, 0, 1, "Print debug information."),
     PRM_Template(PRM_TOGGLE,    1, &names[5], &timeit, 0, 0, 0, 0, 1, "Report the time it took to read in the model."),
     PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf input file."),
@@ -1298,6 +1303,7 @@ SOP_Read3mf::clearData() {
     this->buildItems.clear();
     this->image3dDict.clear();
     this->functionDict.clear();
+    this->volumeDataDict.clear();
 
     this->scale_factor = 1.0f; // Read from 3mf file, so needs to be reset
     this->hasColor = false;
@@ -2262,6 +2268,7 @@ SOP_Read3mf::cookMySop(OP_Context &context) {
     this->convertSRGB = this->CONVERTSRGB(t);
     this->build = this->BUILD(t);
     this->packInstances = this->PACKINSTANCES(t);
+    this->maxVoxels = this->MAXVOXELS(t);
     this->geoOnly = this->GEO(t);
     this->timer = this->TIMER(t);
     this->FILENAME(this->filename, t);
@@ -2382,6 +2389,7 @@ SOP_Read3mf::read(void *data, int index, fpreal t, const PRM_Template *tplate) {
     me->overrideShader = me->OVERRIDE(t);
     me->build = me->BUILD(t);
     me->packInstances = me->PACKINSTANCES(t);
+    me->maxVoxels = me->MAXVOXELS(t);
     me->geoOnly = me->GEO(t);
     me->timer = me->TIMER(t);
     me->FILENAME(me->filename, t);
@@ -3443,9 +3451,7 @@ SOP_Read3mf::handleResources(XMLElement* element) {
         } else if (strcmp(local, "functionfromimage3d") == 0) {
             err = handleFunctionFromImage3D(descendant);
         } else if (strcmp(local, "volumedata") == 0) {
-            this->addReadWarning("This file has volumetric color, material or property data (3mf Volumetric "
-                "Extension <volumedata>), which Read3mf does not currently read. The shapes it applies to are "
-                "read without it.");
+            err = handleVolumeData(descendant);
         } else if (strcmp(local, "implicitfunction") == 0 || strcmp(local, "function") == 0) {
             this->addReadWarning("This file has implicit functions (3mf Implicit Extension), which Read3mf does "
                 "not currently read. Level sets that use them are left out.");
@@ -5273,12 +5279,11 @@ SOP_Read3mf::handleObject(XMLElement* element) {
 
             LOG_DEBUG(false, "Added objGdp for object id " << id);
 
-            // Volumetric Extension: volume data (color and so on) attached to the mesh isn't read
+            // Volumetric Extension: volume data (color) attached to the mesh, read once the mesh is built
+            int meshVolumeDataId = 0;
             for (const tinyxml2::XMLAttribute *attr = descendant->FirstAttribute(); attr; attr = attr->Next()) {
                 if (strcmp(localName(attr->Name()), "volumeid") == 0) {
-                    this->addReadWarning("Some objects have volumetric color, material or property data (3mf "
-                        "Volumetric Extension), which Read3mf does not currently read. Their meshes are read "
-                        "without it.");
+                    meshVolumeDataId = attr->IntValue();
                 }
             }
 
@@ -5298,6 +5303,14 @@ SOP_Read3mf::handleObject(XMLElement* element) {
             }
             LOG_DEBUG(false, "For the mesh of object " << id << " we have "
                 << numVertices << " points and " << numTriangles << " triangles.");
+
+	    if (meshVolumeDataId > 0) {
+		UT_BoundingBox meshBox;
+		objGdp->getBBox(&meshBox);
+		if (meshBox.isValid() && addColorVolumes(id, meshVolumeDataId, meshBox) != ErrorCode::SUCCESS) {
+		    return ErrorCode::BAD_3MF; // addColorVolumes() has put an error on the node
+		}
+	    }
 
 	    // Tag every primitive in this object with the 3mf object it came from,
 	    // so the information survives merging multiple objects into one gdp.
@@ -6463,17 +6476,384 @@ SOP_Read3mf::handleFunctionFromImage3D(XMLElement* element) {
 }
 
 
+// A number for a message: up to 4 significant digits
+static std::string
+numberText(double value) {
+    std::ostringstream text;
+    text << std::setprecision(4) << value;
+    return text.str();
+}
+
+
+//
+// 3mf Volumetric Extension: sampling a <functionfromimage3d> (Volumetric Extension, 2.2). The function's settings,
+// and how to read one channel of its image stack, loaded by loadImageChannels(): stack[(sheet * rows + row) *
+// columns + column], row 0 at v = 0, values 0 to 1.
+//
+struct StackSampler {
+    int             count[3] = {1, 1, 1};   // columns (u), rows (v), sheets (w)
+    UT_Matrix4D     toUVW;                  // object coordinates to UVW
+    bool            nearest = false;
+    int             tile[3] = {0, 0, 0};    // 0 wrap, 1 mirror, 2 clamp
+    double          valueOffset = 0.0;
+    double          valueScale = 1.0;
+
+    static double tileCoord(double s, int style) {
+        if (style == 0) return s - std::floor(s);                                       // wrap
+        if (style == 1) return 1.0 - std::abs(s - 2.0 * std::floor(s / 2.0) - 1.0);     // mirror
+        return std::min(1.0, std::max(0.0, s));                                         // clamp
+    }
+    static int tileIndex(int i, int n, int style) {
+        if (style == 0) return ((i % n) + n) % n;
+        if (style == 1) {
+            const int m = ((i % (2 * n)) + 2 * n) % (2 * n);
+            return (m < n) ? m : 2 * n - 1 - m;
+        }
+        return std::min(n - 1, std::max(0, i));
+    }
+
+    // The function's value at p (object coordinates), from one channel's stack
+    double sample(const std::vector<float>& stack, const UT_Vector3D& p) const {
+        auto texel = [&](int i, int j, int k) -> double {
+            return stack[(static_cast<size_t>(k) * count[1] + j) * count[0] + i];
+        };
+        const UT_Vector3D uvw = p * toUVW;
+        double x[3];
+        for (int a = 0; a < 3; ++a) {
+            x[a] = tileCoord(uvw[a], tile[a]) * count[a] - 0.5; // voxel centers are at (index + 0.5) / count
+        }
+        double value;
+        if (nearest) {
+            int idx[3];
+            for (int a = 0; a < 3; ++a) {
+                // halfway between two centers goes to the lower index
+                idx[a] = tileIndex(static_cast<int>(std::ceil(x[a] - 0.5)), count[a], tile[a]);
+            }
+            value = texel(idx[0], idx[1], idx[2]);
+        } else {
+            int lo[3];
+            int hi[3];
+            double f[3];
+            for (int a = 0; a < 3; ++a) {
+                const double fl = std::floor(x[a]);
+                f[a] = x[a] - fl;
+                lo[a] = tileIndex(static_cast<int>(fl), count[a], tile[a]);
+                hi[a] = tileIndex(static_cast<int>(fl) + 1, count[a], tile[a]);
+            }
+            auto lerp = [](double a, double b, double t) { return a + (b - a) * t; };
+            const double c00 = lerp(texel(lo[0], lo[1], lo[2]), texel(hi[0], lo[1], lo[2]), f[0]);
+            const double c10 = lerp(texel(lo[0], hi[1], lo[2]), texel(hi[0], hi[1], lo[2]), f[0]);
+            const double c01 = lerp(texel(lo[0], lo[1], hi[2]), texel(hi[0], lo[1], hi[2]), f[0]);
+            const double c11 = lerp(texel(lo[0], hi[1], hi[2]), texel(hi[0], hi[1], hi[2]), f[0]);
+            value = lerp(lerp(c00, c10, f[1]), lerp(c01, c11, f[1]), f[2]);
+        }
+        return value * valueScale + valueOffset;
+    }
+
+    // The smallest voxel of the stack in object coordinates; 0 if the transform flattens it
+    double voxelSize() const {
+        if (std::abs(toUVW.determinant()) < 1e-30) {
+            return 0.0;
+        }
+        UT_Matrix4D toObject = toUVW;
+        toObject.invert();
+        double voxel = 1e300;
+        for (int a = 0; a < 3; ++a) {
+            const UT_Vector3D edge(toObject(a, 0), toObject(a, 1), toObject(a, 2));
+            voxel = std::min(voxel, edge.length() / count[a]);
+        }
+        return voxel;
+    }
+};
+
+
+//
+// A grid of voxels for a Houdini volume covering box plus one voxel all round, with voxels as close to voxel as fits
+// the box exactly. The box and the voxel size come from the file as floats, so a box exactly 179 voxels wide can
+// divide out as 179.00002; a thousandth of a voxel is allowed so it doesn't round up to 180, which would put the
+// grid off the file's own voxels.
+//
+struct VolumeGridSpec {
+    int             n[3] = {1, 1, 1};
+    double          size[3] = {1.0, 1.0, 1.0};
+    UT_Vector3D     origin;     // the outer corner
+
+    VolumeGridSpec(const UT_BoundingBox& box, double voxel) {
+        const UT_Vector3D bmin(box.xmin(), box.ymin(), box.zmin());
+        const UT_Vector3D bmax(box.xmax(), box.ymax(), box.zmax());
+        for (int a = 0; a < 3; ++a) {
+            const double extent = bmax[a] - bmin[a];
+            const int inside = std::max(1, static_cast<int>(std::ceil(extent / voxel - 1e-3)));
+            size[a] = (extent > 0.0) ? extent / inside : voxel;
+            n[a] = inside + 2;
+            origin[a] = bmin[a] - size[a];
+        }
+    }
+    double total() const { return static_cast<double>(n[0]) * n[1] * n[2]; }
+    UT_Vector3D center(int i, int j, int k) const {
+        return UT_Vector3D(origin[0] + (i + 0.5) * size[0], origin[1] + (j + 0.5) * size[1],
+                           origin[2] + (k + 0.5) * size[2]);
+    }
+};
+
+
+//
+// Make a Houdini volume named name over the grid spec in gdp, with each voxel's value from value(position). A
+// Houdini volume fills -1 to 1 in its own space, placed by its transform and its point (its center). Returns the
+// volume, or nullptr if it couldn't be made or the read was interrupted (interrupted is then set).
+//
+static GEO_PrimVolume*
+makeVolume(GU_Detail* gdp, const VolumeGridSpec& spec, const char* name,
+           const std::function<double(const UT_Vector3D&)>& value, UT_AutoInterrupt& progress, bool& interrupted) {
+    interrupted = false;
+    GEO_PrimVolume* volume = static_cast<GEO_PrimVolume*>(GU_PrimVolume::build(gdp));
+    if (!volume) {
+        return nullptr;
+    }
+    {
+        UT_VoxelArrayWriteHandleF voxels = volume->getVoxelWriteHandle();
+        voxels->size(spec.n[0], spec.n[1], spec.n[2]);
+        for (int k = 0; k < spec.n[2]; ++k) {
+            if (progress.wasInterrupted()) {
+                interrupted = true;
+                return nullptr;
+            }
+            for (int j = 0; j < spec.n[1]; ++j) {
+                for (int i = 0; i < spec.n[0]; ++i) {
+                    voxels->setValue(i, j, k, static_cast<float>(value(spec.center(i, j, k))));
+                }
+            }
+        }
+    }
+    UT_Matrix3 scale;
+    scale.identity();
+    for (int a = 0; a < 3; ++a) {
+        scale(a, a) = static_cast<float>(0.5 * spec.n[a] * spec.size[a]);
+    }
+    volume->setTransform(scale);
+    gdp->setPos3(volume->getPointOffset(0), UT_Vector3(spec.origin[0] + 0.5 * spec.n[0] * spec.size[0],
+        spec.origin[1] + 0.5 * spec.n[1] * spec.size[1], spec.origin[2] + 0.5 * spec.n[2] * spec.size[2]));
+    GA_RWHandleS(gdp->addStringTuple(GA_ATTRIB_PRIMITIVE, "name", 1)).set(volume->getMapOffset(), name);
+    return volume;
+}
+
+
+//
+// 3mf Volumetric Extension: read the given channels (0 red, 1 green, 2 blue, 3 alpha) of an image stack into
+// stacks, one array per channel: stack[(sheet * rows + row) * columns + column], row 0 at v = 0 (the bottom of the
+// image, since image row 0 is the top: the highest v), values 0 to 1. Gray images give the same value for red,
+// green and blue; images without alpha give 1 for it. stb_image reads 8-bit images as 16-bit too, so both are
+// divided by 65535.
+//
+SOP_Read3mf::ErrorCode
+SOP_Read3mf::loadImageChannels(const Image3DData& image, const std::vector<int>& channels,
+                               std::vector<std::vector<float>>& stacks, const std::string& what) {
+    const int columns = image.columns;
+    const int rows = image.rows;
+    const int sheets = image.sheets;
+    stacks.assign(channels.size(), std::vector<float>(static_cast<size_t>(columns) * rows * sheets));
+    UT_AutoInterrupt progress("Reading image stack");
+    for (int k = 0; k < sheets; ++k) {
+        if (progress.wasInterrupted()) {
+            this->readError("The read was interrupted.");
+            return ErrorCode::OTHER;
+        }
+        const std::string file = this->extractFolder + image.paths[k];
+        int width = 0;
+        int height = 0;
+        int fileChannels = 0;
+        stbi_us* pixels = stbi_load_16(file.c_str(), &width, &height, &fileChannels, 0);
+        if (!pixels) {
+            this->readError("Couldn't read the image '" + image.paths[k] + "' of " + what + ".");
+            return ErrorCode::FILE_FAILURE;
+        }
+        if (width != columns || height != rows) {
+            stbi_image_free(pixels);
+            this->readError("The image '" + image.paths[k] + "' is " + std::to_string(width) + " x "
+                + std::to_string(height) + ", but its image stack says " + std::to_string(columns) + " x "
+                + std::to_string(rows) + ".");
+            return ErrorCode::BAD_3MF;
+        }
+        for (size_t c = 0; c < channels.size(); ++c) {
+            const int channel = channels[c];
+            std::vector<float> &stack = stacks[c];
+            for (int r = 0; r < rows; ++r) {
+                const int j = rows - 1 - r;
+                for (int i = 0; i < columns; ++i) {
+                    const stbi_us* p = pixels + (static_cast<size_t>(r) * columns + i) * fileChannels;
+                    float value;
+                    if (channel == 3) {
+                        value = (fileChannels == 2) ? p[1] : (fileChannels == 4) ? p[3] : 65535.0f;
+                    } else {
+                        value = (fileChannels <= 2) ? p[0] : p[channel];
+                    }
+                    stack[(static_cast<size_t>(k) * rows + j) * columns + i] = value / 65535.0f;
+                }
+            }
+        }
+        stbi_image_free(pixels);
+        if (k == 0 || k == sheets - 1) {
+            LOG_DEBUG(this->debug, "Read sheet " << k << " (" << width << " x " << height << ", " << fileChannels
+                << " channel(s))");
+        }
+    }
+    return ErrorCode::SUCCESS;
+}
+
+
+//
+// 3mf Volumetric Extension: read a <volumedata> into volumeDataDict. Only its <color> is read; material mixing
+// (<composite>) and properties are warned about.
+//
+SOP_Read3mf::ErrorCode
+SOP_Read3mf::handleVolumeData(XMLElement* element) {
+    int id = 0;
+    if (element->QueryIntAttribute("id", &id) != XML_SUCCESS) {
+        this->readError("A volumedata (3mf Volumetric Extension) has no id, or one that isn't a number.");
+        return ErrorCode::BAD_3MF;
+    }
+    VolumeDataInfo info;
+    for (XMLElement* child = element->FirstChildElement(); child; child = child->NextSiblingElement()) {
+        const char* local = localName(child->Name());
+        if (strcmp(local, "color") == 0) {
+            if (child->QueryIntAttribute("functionid", &info.colorFunctionId) != XML_SUCCESS) {
+                this->readError("The color of volumedata " + std::to_string(id) + " has no functionid.");
+                return ErrorCode::BAD_3MF;
+            }
+            const char* channelC = child->Attribute("channel");
+            info.colorChannel = channelC ? localName(channelC) : "";
+            info.colorTransform.identity();
+            if (const char* transformC = child->Attribute("transform")) {
+                if (!parseTransformString(transformC, info.colorTransform)) {
+                    this->readError("The color of volumedata " + std::to_string(id) + " has a transform that isn't "
+                        "12 numbers.");
+                    return ErrorCode::BAD_3MF;
+                }
+            }
+            info.hasColor = true;
+        } else if (strcmp(local, "composite") == 0) {
+            this->addReadWarning("This file has volumetric material mixtures (3mf Volumetric Extension "
+                "<composite>), which Read3mf does not currently read. The shapes they apply to are read without "
+                "them.");
+        } else if (strcmp(local, "property") == 0) {
+            this->addReadWarning("This file has volumetric properties (3mf Volumetric Extension <property>), which "
+                "Read3mf does not currently read. The shapes they apply to are read without them.");
+        }
+    }
+    this->volumeDataDict[id] = info;
+    return ErrorCode::SUCCESS;
+}
+
+
+//
+// 3mf Volumetric Extension: add the color of volume data volumeDataId to object objID, as three Houdini volumes
+// named Cd.x, Cd.y and Cd.z covering box (the object's bounding box) plus one voxel all round, with voxels as small
+// as the color's image stack's smallest voxel. Values are linear, as Houdini's Cd is: the extension takes volumetric
+// color as linear sRGB. They're clamped to 0 to 1, as it says. The volumes are invisible in the viewport, so they
+// don't hide the object; they hold the color for Save3mf (a Color entry named Cd) or for VEX.
+//
+SOP_Read3mf::ErrorCode
+SOP_Read3mf::addColorVolumes(const int objID, const int volumeDataId, const UT_BoundingBox& box) {
+    const std::string what = "The volumetric color of object " + std::to_string(objID);
+    auto itv = this->volumeDataDict.find(volumeDataId);
+    if (itv == this->volumeDataDict.end()) {
+        this->readError("Object " + std::to_string(objID) + " uses volumedata " + std::to_string(volumeDataId)
+            + ", which isn't defined before it.");
+        return ErrorCode::BAD_3MF;
+    }
+    const VolumeDataInfo &info = itv->second;
+    if (!info.hasColor) {
+        return ErrorCode::SUCCESS; // only material mixtures or properties, already warned about
+    }
+    auto itf = this->functionDict.find(info.colorFunctionId);
+    if (itf == this->functionDict.end()) {
+        this->addReadWarning(what + " uses function " + std::to_string(info.colorFunctionId) + ", which isn't a "
+            "functionfromimage3d (perhaps an implicit function). Read3mf doesn't currently read those, so the color "
+            "is left out.");
+        return ErrorCode::SUCCESS;
+    }
+    if (info.colorChannel != "color") {
+        this->addReadWarning(what + " uses the channel '" + info.colorChannel + "', but a color needs the vector "
+            "channel 'color'. The color is left out.");
+        return ErrorCode::SUCCESS;
+    }
+    const FunctionFromImageData &func = itf->second;
+    const Image3DData &image = this->image3dDict[func.imageId];
+
+    StackSampler sampler;
+    sampler.count[0] = image.columns;
+    sampler.count[1] = image.rows;
+    sampler.count[2] = image.sheets;
+    sampler.toUVW = UT_Matrix4D(info.colorTransform);
+    sampler.nearest = func.nearest;
+    for (int a = 0; a < 3; ++a) {
+        sampler.tile[a] = func.tile[a];
+    }
+    sampler.valueOffset = func.valueOffset;
+    sampler.valueScale = func.valueScale;
+    const double voxel = sampler.voxelSize();
+    if (!(voxel > 0.0)) {
+        this->readError(what + " has a transform that flattens it.");
+        return ErrorCode::BAD_3MF;
+    }
+    // Color changes slowly enough that larger voxels lose little, so a color too big for Maximum Voxels is read
+    // with voxels just large enough to fit, rather than stopping the read.
+    const double limit = this->maxVoxels * 1e6;
+    VolumeGridSpec spec(box, voxel);
+    if (spec.total() > limit) {
+        const VolumeGridSpec full = spec;
+        double coarser = voxel * std::cbrt(spec.total() / limit);
+        spec = VolumeGridSpec(box, coarser);
+        while (spec.total() > limit) {
+            coarser *= 1.02; // the padding voxel all round keeps the first guess slightly too small
+            spec = VolumeGridSpec(box, coarser);
+        }
+        this->addReadWarning(what + " would need " + std::to_string(full.n[0]) + " x " + std::to_string(full.n[1])
+            + " x " + std::to_string(full.n[2]) + " voxels of " + numberText(voxel) + ", more than Maximum Voxels ("
+            + std::to_string(this->maxVoxels) + " million), so it was read with voxels of " + numberText(coarser)
+            + " (" + std::to_string(spec.n[0]) + " x " + std::to_string(spec.n[1]) + " x " + std::to_string(spec.n[2])
+            + "). Raise Maximum Voxels to read it at the file's own voxel size.");
+    }
+
+    std::vector<std::vector<float>> stacks;
+    ErrorCode err = this->loadImageChannels(image, {0, 1, 2}, stacks, what);
+    if (err != ErrorCode::SUCCESS) {
+        return err;
+    }
+    GU_Detail* objGdp = this->objectDict[objID]->objGdpHandle.gdpNC();
+    UT_AutoInterrupt progress("Reading volumetric color");
+    static const char* const names[3] = {"Cd.x", "Cd.y", "Cd.z"};
+    for (int c = 0; c < 3; ++c) {
+        const std::vector<float> &stack = stacks[c];
+        bool interrupted = false;
+        GEO_PrimVolume* volume = makeVolume(objGdp, spec, names[c], [&](const UT_Vector3D& p) {
+            return std::min(1.0, std::max(0.0, sampler.sample(stack, p)));
+        }, progress, interrupted);
+        if (!volume) {
+            this->readError(interrupted ? std::string("The read was interrupted.")
+                                        : "Couldn't make a volume for " + what + ".");
+            return ErrorCode::OTHER;
+        }
+        volume->setBorder(GEO_VOLUMEBORDER_STREAK, 0.0);
+        volume->setVisualization(GEO_VOLUMEVIS_INVISIBLE, 0.0, 1.0);
+    }
+    LOG_DEBUG(this->debug, what << ": " << spec.n[0] << " x " << spec.n[1] << " x " << spec.n[2] << " voxels");
+    return ErrorCode::SUCCESS;
+}
+
+
 //
 // 3mf Volumetric Extension: make the shape of object objID from its <levelset> element, as a Houdini volume named
-// "surface" (the name Save3mf writes level sets from by default), in the object's detail.
+// "surface" (the name Save3mf's Volumes list writes level sets from by default), in the object's detail. If the
+// level set has volume data with a color, add it too (addColorVolumes()).
 //
 // The level set's shape is where its function is below zero, inside the mesh meshid. The function is sampled as
-// the extension describes (its transform takes object coordinates to the image stack's UVW coordinates, sampled
-// with the function's filter and tile styles), at the centers of a grid of voxels covering the mesh's bounding box
-// plus one voxel all round. The voxels are as small as the image stack's smallest voxel, in object coordinates;
-// for a file from Save3mf they fall exactly on the stack's own voxels, so the values come back as they were. Each
-// voxel holds the larger of the function's value and the signed distance to the bounding box, which clips the
-// shape to the box and closes it there. Values are negative inside, as in VDB and IsoOffset signed distances.
+// the extension describes (StackSampler) at the centers of a grid of voxels covering the mesh's bounding box plus
+// one voxel all round (VolumeGridSpec). The voxels are as small as the image stack's smallest voxel, in object
+// coordinates; for a file from Save3mf they fall exactly on the stack's own voxels, so the values come back as they
+// were. Each voxel holds the larger of the function's value and the signed distance to the bounding box, which
+// clips the shape to the box and closes it there. Values are negative inside, as in VDB and IsoOffset signed
+// distances.
 //
 SOP_Read3mf::ErrorCode
 SOP_Read3mf::handleLevelSet(XMLElement* element, const int objID) {
@@ -6532,151 +6912,51 @@ SOP_Read3mf::handleLevelSet(XMLElement* element, const int objID) {
             "before it.");
         return ErrorCode::BAD_3MF;
     }
-    LOG_DEBUG(this->debug, what << ": function " << functionId << ", image3d " << func.imageId << " ("
-        << image.columns << " x " << image.rows << " x " << image.sheets << "), mesh " << meshId << ", channel "
-        << channel);
     if (!element->BoolAttribute("meshbboxonly", false)) {
         this->addReadWarning("Some level sets are meant to be clipped to a mesh, but Read3mf currently clips them "
             "to the mesh's bounding box instead. Where the mesh isn't a box, the shape can come out larger.");
     }
+    LOG_DEBUG(this->debug, what << ": function " << functionId << ", image3d " << func.imageId << " ("
+        << image.columns << " x " << image.rows << " x " << image.sheets << "), mesh " << meshId << ", channel "
+        << channel);
 
-    // Read the stack's channel: stack[(sheet * rows + row) * columns + column], row 0 at v = 0 (the bottom of
-    // the image), values 0 to 1. stb_image reads 8-bit images as 16-bit too, so both are divided by 65535.
-    const int columns = image.columns;
-    const int rows = image.rows;
-    const int sheets = image.sheets;
-    std::vector<float> stack(static_cast<size_t>(columns) * rows * sheets);
-    UT_AutoInterrupt progress("Reading level set");
-    for (int k = 0; k < sheets; ++k) {
-        if (progress.wasInterrupted()) {
-            this->readError("The read was interrupted.");
-            return ErrorCode::OTHER;
-        }
-        const std::string file = this->extractFolder + image.paths[k];
-        int width = 0;
-        int height = 0;
-        int channels = 0;
-        stbi_us* pixels = stbi_load_16(file.c_str(), &width, &height, &channels, 0);
-        if (!pixels) {
-            this->readError("Couldn't read the image '" + image.paths[k] + "' of " + what + ".");
-            return ErrorCode::FILE_FAILURE;
-        }
-        if (width != columns || height != rows) {
-            stbi_image_free(pixels);
-            this->readError("The image '" + image.paths[k] + "' is " + std::to_string(width) + " x "
-                + std::to_string(height) + ", but its image stack says " + std::to_string(columns) + " x "
-                + std::to_string(rows) + ".");
-            return ErrorCode::BAD_3MF;
-        }
-        for (int r = 0; r < rows; ++r) {
-            const int j = rows - 1 - r; // image row 0 is the top: the highest v
-            for (int i = 0; i < columns; ++i) {
-                const stbi_us* p = pixels + (static_cast<size_t>(r) * columns + i) * channels;
-                float value;
-                if (channelIndex == 3) {
-                    // Alpha, or 1 for an image without it
-                    value = (channels == 2) ? p[1] : (channels == 4) ? p[3] : 65535.0f;
-                } else {
-                    // Gray images give the same value for red, green and blue
-                    value = (channels <= 2) ? p[0] : p[channelIndex];
-                }
-                stack[(static_cast<size_t>(k) * rows + j) * columns + i] = value / 65535.0f;
-            }
-        }
-        stbi_image_free(pixels);
-        if (k == 0 || k == sheets - 1) {
-            LOG_DEBUG(this->debug, "Read sheet " << k << " (" << width << " x " << height << ", " << channels
-                << " channel(s))");
-        }
+    StackSampler sampler;
+    sampler.count[0] = image.columns;
+    sampler.count[1] = image.rows;
+    sampler.count[2] = image.sheets;
+    sampler.toUVW = UT_Matrix4D(transformF);
+    sampler.nearest = func.nearest;
+    for (int a = 0; a < 3; ++a) {
+        sampler.tile[a] = func.tile[a];
     }
-
-    // Sampling the function at a point in object coordinates (Volumetric Extension, 2.2)
-    const UT_Matrix4D toUVW(transformF);
-    const int count[3] = {columns, rows, sheets};
-    auto tileCoord = [](double s, int style) -> double {
-        if (style == 0) return s - std::floor(s);                                       // wrap
-        if (style == 1) return 1.0 - std::abs(s - 2.0 * std::floor(s / 2.0) - 1.0);     // mirror
-        return std::min(1.0, std::max(0.0, s));                                         // clamp
-    };
-    auto tileIndex = [](int i, int n, int style) -> int {
-        if (style == 0) return ((i % n) + n) % n;
-        if (style == 1) {
-            const int m = ((i % (2 * n)) + 2 * n) % (2 * n);
-            return (m < n) ? m : 2 * n - 1 - m;
-        }
-        return std::min(n - 1, std::max(0, i));
-    };
-    auto texel = [&](int i, int j, int k) -> double {
-        return stack[(static_cast<size_t>(k) * rows + j) * columns + i];
-    };
-    auto sample = [&](const UT_Vector3D& p) -> double {
-        const UT_Vector3D uvw = p * toUVW;
-        double x[3];
-        for (int a = 0; a < 3; ++a) {
-            // voxel centers are at (index + 0.5) / count
-            x[a] = tileCoord(uvw[a], func.tile[a]) * count[a] - 0.5;
-        }
-        double value;
-        if (func.nearest) {
-            int idx[3];
-            for (int a = 0; a < 3; ++a) {
-                // halfway between two centers goes to the lower index
-                idx[a] = tileIndex(static_cast<int>(std::ceil(x[a] - 0.5)), count[a], func.tile[a]);
-            }
-            value = texel(idx[0], idx[1], idx[2]);
-        } else {
-            int lo[3];
-            int hi[3];
-            double f[3];
-            for (int a = 0; a < 3; ++a) {
-                const double fl = std::floor(x[a]);
-                f[a] = x[a] - fl;
-                lo[a] = tileIndex(static_cast<int>(fl), count[a], func.tile[a]);
-                hi[a] = tileIndex(static_cast<int>(fl) + 1, count[a], func.tile[a]);
-            }
-            auto lerp = [](double a, double b, double t) { return a + (b - a) * t; };
-            const double c00 = lerp(texel(lo[0], lo[1], lo[2]), texel(hi[0], lo[1], lo[2]), f[0]);
-            const double c10 = lerp(texel(lo[0], hi[1], lo[2]), texel(hi[0], hi[1], lo[2]), f[0]);
-            const double c01 = lerp(texel(lo[0], lo[1], hi[2]), texel(hi[0], lo[1], hi[2]), f[0]);
-            const double c11 = lerp(texel(lo[0], hi[1], hi[2]), texel(hi[0], hi[1], hi[2]), f[0]);
-            value = lerp(lerp(c00, c10, f[1]), lerp(c01, c11, f[1]), f[2]);
-        }
-        return value * func.valueScale + func.valueOffset;
-    };
-
-    // The grid: voxels as small as the stack's smallest voxel in object coordinates, covering the bounding box
-    // exactly, plus one voxel all round.
-    UT_Matrix4D toObject = toUVW;
-    if (std::abs(toUVW.determinant()) < 1e-30) {
+    sampler.valueOffset = func.valueOffset;
+    sampler.valueScale = func.valueScale;
+    const double voxel = sampler.voxelSize();
+    if (!(voxel > 0.0)) {
         this->readError(what + " has a transform that flattens it.");
         return ErrorCode::BAD_3MF;
     }
-    toObject.invert();
-    double voxel = 1e300;
-    for (int a = 0; a < 3; ++a) {
-        const UT_Vector3D edge(toObject(a, 0), toObject(a, 1), toObject(a, 2));
-        voxel = std::min(voxel, edge.length() / count[a]);
-    }
-    const UT_Vector3D bmin(bbox.xmin(), bbox.ymin(), bbox.zmin());
-    const UT_Vector3D bmax(bbox.xmax(), bbox.ymax(), bbox.zmax());
-    int n[3];
-    double size[3];
-    for (int a = 0; a < 3; ++a) {
-        const double extent = bmax[a] - bmin[a];
-        // The box and the voxel size come from the file as floats, so a box exactly 179 voxels wide can divide out
-        // as 179.00002; allow a thousandth of a voxel so it doesn't round up to 180, which would put the grid off
-        // the file's own voxels.
-        const int inside = std::max(1, static_cast<int>(std::ceil(extent / voxel - 1e-3)));
-        size[a] = (extent > 0.0) ? extent / inside : voxel;
-        n[a] = inside + 2;
-    }
-    const double total = static_cast<double>(n[0]) * n[1] * n[2];
-    if (total > 512.0 * 512.0 * 512.0) {
-        this->readError(what + " would need " + std::to_string(n[0]) + " x " + std::to_string(n[1]) + " x "
-            + std::to_string(n[2]) + " voxels, more than Read3mf currently reads (512 x 512 x 512).");
+    const VolumeGridSpec spec(bbox, voxel);
+    if (spec.total() > this->maxVoxels * 1e6) {
+        this->readError(what + " would need " + std::to_string(spec.n[0]) + " x " + std::to_string(spec.n[1]) + " x "
+            + std::to_string(spec.n[2]) + " voxels (" + numberText(spec.total() / 1e6) + " million), more than "
+            "Maximum Voxels (" + std::to_string(this->maxVoxels) + " million). Raise Maximum Voxels if your computer "
+            "has the memory (about 4 MB per million voxels).");
         return ErrorCode::OTHER;
     }
-    const UT_Vector3D origin(bmin[0] - size[0], bmin[1] - size[1], bmin[2] - size[2]); // outer corner
+    LOG_DEBUG(this->debug, "Level set grid " << spec.n[0] << " x " << spec.n[1] << " x " << spec.n[2] << ", voxel "
+        << voxel);
+
+    std::vector<std::vector<float>> stacks;
+    ErrorCode err = this->loadImageChannels(image, {channelIndex}, stacks, what);
+    if (err != ErrorCode::SUCCESS) {
+        return err;
+    }
+    const std::vector<float> &stack = stacks[0];
+
+    // The signed distance to the bounding box, negative inside
+    const UT_Vector3D bmin(bbox.xmin(), bbox.ymin(), bbox.zmin());
+    const UT_Vector3D bmax(bbox.xmax(), bbox.ymax(), bbox.zmax());
     const UT_Vector3D boxCenter = (bmin + bmax) * 0.5;
     const UT_Vector3D boxHalf = (bmax - bmin) * 0.5;
     auto boxDistance = [&](const UT_Vector3D& p) -> double {
@@ -6689,63 +6969,39 @@ SOP_Read3mf::handleLevelSet(XMLElement* element, const int objID) {
         return std::sqrt(outside) + std::min(std::max(q[0], std::max(q[1], q[2])), 0.0);
     };
 
-    LOG_DEBUG(this->debug, "Level set grid " << n[0] << " x " << n[1] << " x " << n[2] << ", voxel " << voxel);
     GU_Detail* objGdp = this->objectDict[objID]->objGdpHandle.gdpNC();
-    LOG_DEBUG(this->debug, "Building the volume primitive in detail " << objGdp);
-    GEO_PrimVolume* volume = static_cast<GEO_PrimVolume*>(GU_PrimVolume::build(objGdp));
-    LOG_DEBUG(this->debug, "Built volume " << volume);
-    if (!volume) {
-        this->readError("Couldn't make a volume for " + what + ".");
-        return ErrorCode::OTHER;
-    }
+    UT_AutoInterrupt progress("Reading level set");
     double highest = 0.0;
     bool anyInside = false;
-    {
-        UT_VoxelArrayWriteHandleF voxels = volume->getVoxelWriteHandle();
-        LOG_DEBUG(this->debug, "Got the voxel write handle; sizing it");
-        voxels->size(n[0], n[1], n[2]);
-        LOG_DEBUG(this->debug, "Sized; filling the voxels");
-        for (int k = 0; k < n[2]; ++k) {
-            if (progress.wasInterrupted()) {
-                this->readError("The read was interrupted.");
-                return ErrorCode::OTHER;
-            }
-            for (int j = 0; j < n[1]; ++j) {
-                for (int i = 0; i < n[0]; ++i) {
-                    const UT_Vector3D p(origin[0] + (i + 0.5) * size[0], origin[1] + (j + 0.5) * size[1],
-                                        origin[2] + (k + 0.5) * size[2]);
-                    const double value = std::max(sample(p), boxDistance(p));
-                    highest = std::max(highest, value);
-                    anyInside = anyInside || value < 0.0;
-                    voxels->setValue(i, j, k, static_cast<float>(value));
-                }
-            }
-        }
+    bool interrupted = false;
+    GEO_PrimVolume* volume = makeVolume(objGdp, spec, "surface", [&](const UT_Vector3D& p) {
+        const double value = std::max(sampler.sample(stack, p), boxDistance(p));
+        highest = std::max(highest, value);
+        anyInside = anyInside || value < 0.0;
+        return value;
+    }, progress, interrupted);
+    if (!volume) {
+        this->readError(interrupted ? std::string("The read was interrupted.")
+                                    : "Couldn't make a volume for " + what + ".");
+        return ErrorCode::OTHER;
     }
     LOG_DEBUG(this->debug, "Filled the voxels; values up to " << highest << (anyInside ? ", some inside" : ", none inside"));
-    // A Houdini volume fills -1 to 1 in its own space, placed by its transform and its point (its center)
-    UT_Matrix3 scale;
-    scale.identity();
-    for (int a = 0; a < 3; ++a) {
-        scale(a, a) = static_cast<float>(0.5 * n[a] * size[a]);
-    }
-    volume->setTransform(scale);
-    LOG_DEBUG(this->debug, "Set the volume's transform");
-    objGdp->setPos3(volume->getPointOffset(0), UT_Vector3(origin[0] + 0.5 * n[0] * size[0],
-        origin[1] + 0.5 * n[1] * size[1], origin[2] + 0.5 * n[2] * size[2]));
-    LOG_DEBUG(this->debug, "Set the volume's position");
-    volume->setBorder(GEO_VOLUMEBORDER_CONSTANT, std::max(highest, size[0])); // outside beyond the volume
-    LOG_DEBUG(this->debug, "Set the volume's border");
-    volume->setVisualization(GEO_VOLUMEVIS_ISO, 0.0, 1.0);                     // show the surface
-    LOG_DEBUG(this->debug, "Set the volume's visualization");
-    GA_RWHandleS(objGdp->addStringTuple(GA_ATTRIB_PRIMITIVE, "name", 1)).set(volume->getMapOffset(), "surface");
-    LOG_DEBUG(this->debug, "Named the volume");
-
+    volume->setBorder(GEO_VOLUMEBORDER_CONSTANT, std::max(highest, spec.size[0])); // outside beyond the volume
+    volume->setVisualization(GEO_VOLUMEVIS_ISO, 0.0, 1.0);                         // show the surface
     if (!anyInside) {
         this->addReadWarning(what + " has nothing inside it (its function is nowhere below zero inside its box).");
     }
-    LOG_DEBUG(this->debug, what << ": " << n[0] << " x " << n[1] << " x " << n[2] << " voxels of " << size[0]
-        << " x " << size[1] << " x " << size[2]);
+    LOG_DEBUG(this->debug, what << ": " << spec.n[0] << " x " << spec.n[1] << " x " << spec.n[2] << " voxels of "
+        << spec.size[0] << " x " << spec.size[1] << " x " << spec.size[2]);
+
+    // Volumetric color of the level set
+    int volumeDataId = 0;
+    if (element->QueryIntAttribute("volumeid", &volumeDataId) == XML_SUCCESS && volumeDataId > 0) {
+        err = this->addColorVolumes(objID, volumeDataId, bbox);
+        if (err != ErrorCode::SUCCESS) {
+            return err;
+        }
+    }
     return ErrorCode::SUCCESS;
 }
 } // end HDK_Sample

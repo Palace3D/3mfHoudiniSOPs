@@ -23,10 +23,12 @@ example from a Copy to Points with Pack and Instance on) as 3mf
 instances: each distinct packed geometry is written once, and each
 packed primitive places it with its own transform.
 
-Signed distance volumes in the input (VDBs or Houdini volumes) named
-in __Level Set Volumes__ are written as level sets of the 3mf
-Volumetric Extension: objects whose shape is the surface where the
-distance is zero, rather than a mesh. See Level Sets, below.
+Volumes in the input (VDBs or Houdini volumes) named in the
+__Volumes__ list are written with the 3mf Volumetric Extension:
+signed distance volumes as level sets (objects whose shape is the
+surface where the distance is zero, rather than a mesh), and color
+volumes as color that runs through the inside of meshes and level
+sets. See Level Sets and Volumetric Color, below.
 
 The input's polygons must be triangles, including inside packed primitives.
 Problems stop the save with an error on the node; warnings from the
@@ -78,8 +80,9 @@ a stack of PNG images, one per layer of voxels, and the printer finds
 the surface where the distance is zero. A shape described this way
 needs no triangles, however fine its detail.
 
-Save3mf writes each volume whose `name` attribute matches __Level Set
-Volumes__ (by default, `surface`) as an object of its own:
+Save3mf writes each volume whose `name` attribute matches a Level
+Set entry of the __Volumes__ list (by default, `surface`) as an
+object of its own:
 
 - The values are written on the volume's own voxels, so its voxel size
   sets the file's resolution. For a VDB, the written region is its
@@ -102,8 +105,8 @@ Volumes__ (by default, `surface`) as an object of its own:
   extension (most slicers, so far) should then refuse the file rather
   than print it without its level set objects.
 
-Volumes that don't match __Level Set Volumes__ aren't written, and
-the node warns, naming them.
+Volumes that don't match any entry of the __Volumes__ list aren't
+written, and the node warns, naming them.
 
 [Node:sop/hdk_read3mf] reads level sets back in as volumes named
 `surface`, so a file read and saved again keeps them.
@@ -114,6 +117,47 @@ NOTE:
     Extension's definition (the layout in its Figure 3-1), which
     Save3mf follows. Features on +X and +Y appear on -X and -Y
     there.
+
+== Volumetric Color ==
+
+The 3mf Volumetric Extension can give an object color throughout its
+inside, not just on its surface, from a color volume: in Houdini, a
+`Cd` volume, for example from Volume Rasterize Attributes. A printer
+that supports it colors the whole part, so color shows where it's
+cut, sanded or worn, and can change gradually inside it.
+
+To write one, add an entry to the __Volumes__ list with the Role
+__Color__ and the volume's name (usually `Cd`). The color can be:
+
+- A vector VDB with that name, or
+- Three volumes with that name plus `.x`, `.y` and `.z` (or `.r`,
+  `.g` and `.b`), such as `Cd.x`, `Cd.y` and `Cd.z`, with the same
+  voxels. [Node:sop/hdk_read3mf] brings volumetric color in this way.
+
+Which objects it colors is set by the __Object Attribute__ (by default
+`object_id`) on the color volume(s):
+
+- An id of 1 or more colors the object with that id: a mesh object
+  or a level set.
+- An id of 0, or no such attribute, colors every object that has no
+  color of its own. That's the simple case: one shape, one color
+  volume.
+
+The values are written as they are, linear, as Houdini's `Cd` is:
+the Volumetric Extension takes volumetric color as linear sRGB, so
+__Convert sRGB__ doesn't apply. Values outside 0 to 1 are clamped,
+with a warning. Use 16-bit (__Bit Depth__): 8-bit linear values make
+dark colors noticeably coarse.
+
+The color is only used inside the object it colors; outside, it's
+ignored. Where an object also has surface colors or textures, those
+take precedence in a thin layer at its surface, and the volumetric
+color applies everywhere else.
+
+Volumetric color is optional for programs that read 3mf files, so a
+file whose only volumetric content is color doesn't mark the
+extension as required: programs that don't support it print the
+meshes with their surface colors.
 
 == Limitations ==
 
@@ -137,14 +181,17 @@ Each item below says what happens when the input is affected.
   transform that itself contains packed primitives can't be written;
   the save stops with an error. Unpack it first.
 
-- Volumes. Only level sets (signed distance fields) are currently
-  written. The Volumetric Extension can also carry color, material
-  mixtures and other properties through a volume; Save3mf doesn't
-  write those yet. Volumes inside packed primitives stop the save
-  with an error; unpack them first. A volume whose voxels aren't
-  evenly spaced (a frustum-shaped volume, for example) can't be
-  described by a 3mf level set, and stops the save with an error;
-  resample it first.
+- Volumes. Level sets and color are currently written; the
+  Volumetric Extension's material mixtures and other properties are
+  not yet. Volumes inside packed primitives stop the save with an
+  error; unpack them first. A volume whose voxels aren't evenly
+  spaced (a frustum-shaped volume, for example) can't be described in
+  a 3mf file, and stops the save with an error; resample it first.
+
+- Volumetric color on instances. Volumetric color isn't written for
+  objects inside packed primitives, since every placement of an
+  instance shares one mesh; the node shows a warning. Unpack them to
+  color them.
 
 @parameters
 
@@ -394,24 +441,49 @@ Write Packed Primitives as Instances:
     fragments or Alembic, stop the save with an error; unpack them
     first.
 
-Level Set Volumes:
-    #id: levelsetVolumes
-    The volumes to write as level set objects, matched against each
-    volume primitive's `name` attribute. Separate several names with
-    spaces; `*` matches any run of characters and `?` any one
-    character, and a name starting with `^` takes matching volumes
-    back out (`* ^density` is every volume but `density`). The
-    default, `surface`, is the name VDB from Polygons gives a signed
-    distance field. Empty: no level sets are written.
+Volumes:
+    #id: volumes
+    The volumes to write with the 3mf Volumetric Extension, one entry
+    per name, each with a role. Add and remove entries with the + and
+    - buttons. Each volume is matched against the entries in order,
+    and the first entry that matches decides what it's written as.
+    Volumes that match no entry aren't written, and the node warns,
+    naming them.
 
-    Each matching volume must hold one value per voxel: a signed
-    distance, negative inside the shape and positive outside. A VDB
-    whose class isn't "level set" is written anyway, with a warning.
-    See Level Sets, above.
+    A new node starts with one entry: `surface` as a Level Set, the
+    name VDB from Polygons gives a signed distance field. For color,
+    add an entry `Cd` as Color.
+
+    Volume Name:
+        #id: volumeName#
+        The volumes this entry writes, matched against each volume
+        primitive's `name` attribute. Separate several names with
+        spaces; `*` matches any run of characters and `?` any one
+        character, and a name starting with `^` takes matching volumes
+        back out (`* ^density` is every volume but `density`).
+
+        For Color, this is the name of a vector volume, or the name
+        that three volumes share before their `.x`, `.y` and `.z` (or
+        `.r`, `.g` and `.b`).
+
+    Role:
+        #id: volumeRole#
+        What the volumes are written as.
+
+        * Level Set: each volume is a signed distance field, negative
+          inside the shape and positive outside, and is written as an
+          object whose shape is where the distance is zero. A VDB
+          whose class isn't "level set" is written anyway, with a
+          warning. See Level Sets, above.
+        * Color: linear `Cd`, written as color throughout the inside
+          of the object with the same `object_id`, or of every object
+          for id 0. See Volumetric Color, above.
 
 Bit Depth:
     #id: volumeBitDepth
-    Bits per voxel in the PNG images that hold the level sets.
+    Bits per sample in the PNG images that hold the level sets and
+    colors. For color, use 16-bit: colors are stored linear, so 8-bit
+    makes dark colors coarse.
 
     * 16-bit (the default): each stored distance is one of 65,536
       steps across the stored range, as the 3mf Volumetric Extension

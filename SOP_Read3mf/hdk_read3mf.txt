@@ -110,7 +110,7 @@ instead of a mesh: a function of position (in practice a stack of
 images, one per layer of voxels), and the shape is where it's below
 zero. A box mesh bounds where the function is used. Save3mf writes
 such objects from signed distance volumes ([Node:sop/hdk_save3mf],
-__Level Set Volumes__).
+the __Volumes__ list).
 
 Read3mf brings each level set object in as a Houdini volume holding a
 signed distance: negative inside, zero on the surface, positive
@@ -144,6 +144,31 @@ NOTE:
     definition (the layout in its Figure 3-1), so a file that looks
     right in Gladius can come in turned in Houdini, and the other way
     round.
+
+== Volumetric Color ==
+
+A mesh or level set object can have color throughout its inside
+(3mf Volumetric Extension). Read3mf brings it in as three volumes
+named `Cd.x`, `Cd.y` and `Cd.z`, in the object's geometry next to its
+triangles or level set:
+
+- They cover the object's bounding box plus one voxel all round,
+  with voxels as small as the file's color images' smallest voxel
+  (or larger, if that would be more than __Maximum Voxels__),
+  and are placed with the object.
+- Their values are linear, as Houdini's `Cd` is (the extension stores
+  volumetric color as linear sRGB, so Convert sRGB doesn't apply),
+  from 0 to 1.
+- They carry the object's `object_id` and other primitive attributes,
+  so a Color entry named `Cd` in [Node:sop/hdk_save3mf]'s __Volumes__
+  list writes them back as the same object's color.
+- They're invisible in the viewport, so they don't hide the object.
+  To see the color, for example, use a Volume Visualization SOP, or
+  sample it onto the triangles in a Point Wrangle with
+  `v@Cd = set(volumesample(0, "Cd.x", @P), volumesample(0, "Cd.y", @P), volumesample(0, "Cd.z", @P));`.
+
+The triangles' own colors, if the file has any, are read as usual:
+in 3mf they take precedence at the surface.
 
 == Materials and Shaders ==
 
@@ -226,15 +251,16 @@ is affected.
   the mesh isn't a box, the shape can come out larger.
 
 - Volumetric data and implicit functions. Of the 3mf Volumetric
-  Extension, only level sets whose function is a stack of images are
-  currently read. Volumetric color, material mixtures and properties
-  (`<volumedata>`) are skipped, with a warning on the node, and the
-  shapes they apply to come in without them. Level sets made from
+  Extension, only level sets and color whose functions are stacks of
+  images are currently read. Volumetric material mixtures and
+  properties are skipped, with a warning on the node, and the shapes
+  they apply to come in without them. Level sets and colors made from
   implicit functions (3mf Implicit Extension) are left out, with a
   warning.
 
-- Level set size. A level set that would need more than 512 x 512 x
-  512 voxels stops the import with an error.
+- Volume size. A level set that would need more voxels than
+  __Maximum Voxels__ stops the import with an error; a color is read
+  with larger voxels instead, with a warning.
 
 - Other extensions. Read3mf currently understands only the
   Materials, Production and Volumetric extensions. If a file says it requires any
@@ -335,6 +361,24 @@ Convert sRGB:
     on for files from other applications. Turn it off for files
     written by Save3mf 3.0 or earlier, which stored linear values
     unconverted (see the warning at the top of this page).
+
+Maximum Voxels (Millions):
+    #id: maxVoxels
+    The most voxels, in millions, that Read3mf makes for one volume:
+    a level set, or each of the three volumes of a color. The default,
+    134, is about 512 x 512 x 512. Takes effect the next time Read is
+    pressed.
+
+    Each million voxels takes about 4 MB per volume, so a level set of
+    134 million voxels takes about 540 MB, and a color (three volumes)
+    about 1.6 GB, plus the file's images while they're read. Raise it
+    if your computer has the memory to spare.
+
+    * A level set that needs more stops the read with an error naming
+      how many it needs, since larger voxels would change its shape.
+    * A color that needs more is read with voxels just large enough to
+      fit, with a warning giving the voxel size used. Color usually
+      changes slowly, so it loses little.
 
 Debug:
     #id: debug
