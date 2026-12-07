@@ -135,7 +135,7 @@ private:
     //      name attribute; Mesh Name and File Name defaults changed (empty, and $HIP/my-model.3mf)
     // 4.0: volumes (VDB or Houdini volumes) named in the Volumes list written with the 3mf Volumetric Extension:
     //      signed distance volumes as level set objects, color volumes as volumetric color of meshes and level
-    //      sets, volumes as properties (<v:property>) and as material mixtures (<v:composite> of base materials),
+    //      sets, volumes as properties (<v:property>, scalar or vector) and as material mixtures (<v:composite> of base materials),
     //      one <v:volumedata> per object combining them, with their voxels as PNG image stacks under /3D/volumetric/;
     //      a mesh with volume data and no surface color of its own gets no pid, so no default color covers its surface
     static constexpr const char*    EXPORTER_VERSION = "4.0";
@@ -206,6 +206,7 @@ private:
     // Errors and warnings from the last save, put back on the node on each cook that doesn't save
     std::vector<std::string>    lastSaveErrors;
     std::vector<std::string>    lastSaveWarnings;
+    std::string         messagePrefix();    // "Save3mf /obj/geo1/hdk_save3mf1: ", for console messages
     void                saveError(const std::string& message);
     void                saveWarning(const std::string& message);
     void                showLastSaveMessages();
@@ -259,15 +260,19 @@ private:
     };
 
     // A volume of the input written as volume data of objects (3mf Volumetric Extension): a color (one vector
-    // VDB, or three scalar volumes name.x, .y and .z, or .r, .g and .b), a property (one scalar volume) or a
-    // material's mixing contribution (one scalar volume). fileId is the object id it applies to (0 = every object
-    // that has none of its own). Once its image stack is written (writeFieldVolume()), functionId, transform and
-    // minFeatureSize say how a <v:color>, <v:property> or <v:materialmapping> refers to it.
+    // VDB, or three scalar volumes name.x, .y and .z, or .r, .g and .b), a property (one scalar volume, or a vector
+    // property made like a color) or a material's mixing contribution (one scalar volume). fileId is the object id
+    // it applies to (0 = every object that has none of its own). Once its image stack is written
+    // (writeFieldVolume()), functionId, transform and minFeatureSize say how a <v:color>, <v:property> or
+    // <v:materialmapping> refers to it.
     struct FieldPart {
         VolumeRole              role = VolumeRole::COLOR;
         std::vector<GA_Offset>  prims;
         std::string             volumeName;
         int                     fileId = 0;
+        // Property: a vector (three values per voxel, written as an RGB stack read through channel "color") rather
+        // than a scalar
+        bool                    vector = false;
         // Property: its name without a prefix, the prefix asked for (empty: one is chosen), and its namespace URI
         std::string             propertyName;
         std::string             propertyPrefix;

@@ -421,7 +421,9 @@ list them in its **Volumes** list, each entry a name and a role:
   with the same `object_id`, or of every object for id 0. It's stored
   linear, as the extension specifies.
 - **Property:** a scalar volume becomes a named property, such as
-  conductivity or translucency, throughout the inside of those objects. The entry gives
+  conductivity or translucency, throughout the inside of those objects,
+  and a vector volume (or `.x`, `.y` and `.z` volumes, as for Color) a
+  vector property, such as a fiber direction. The entry gives
   its name and the namespace (a URI of your own, or your printer
   maker's) that says what it means and its units. Values are stored as
   they are, whatever their range.
@@ -443,7 +445,8 @@ optional, so other software prints the meshes without them; turn on
 **Require Volumetric Extension** when the part depends on them.
 `Read3mf` reads level sets back in as signed distance volumes named
 `surface`, volumetric color as volumes `Cd.x`, `Cd.y` and `Cd.z`,
-properties as volumes named after the property, and materials as one
+properties as volumes named after the property (a vector property as
+three, with `.x`, `.y` and `.z`), and materials as one
 volume per material, all with the object's `object_id` and attributes
 that let `Save3mf` write them back the same.
 
@@ -506,8 +509,8 @@ Figure 3-1), which both SOPs follow.
   colors, unpack before saving.
 - A mirrored packed primitive that itself contains packed primitives
   can't be written; the save stops with an error. Unpack it first.
-- Of the Volumetric Extension, level sets, color, properties (one
-  value per point) and material mixtures are written, as image stacks;
+- Of the Volumetric Extension, level sets, color, properties (scalar
+  or vector) and material mixtures are written, as image stacks;
   implicit functions are not yet. Volumes inside packed primitives, and
   volumes whose voxels aren't evenly spaced (such as frustum-shaped
   ones), stop the save with an error. Color, properties and materials

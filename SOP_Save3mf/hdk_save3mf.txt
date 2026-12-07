@@ -191,8 +191,10 @@ node warns): every placement of an instance shares one mesh.
 
 The 3mf Volumetric Extension can give the inside of an object any
 named physical property, such as electrical conductivity: one value
-at each point, from a scalar volume. Add an entry to the __Volumes__
-list with the Role __Property__ and the volume's name, and fill in:
+at each point, from a scalar volume, or three for a vector property,
+such as a direction for fibers to follow. Add an entry to the
+__Volumes__ list with the Role __Property__ and the volume's name, and
+fill in:
 
 - __Property Name__: e.g. `conductivity`, or with a prefix of your
   choosing, e.g. `p3d:conductivity`.
@@ -213,6 +215,28 @@ that spans orders of magnitude, such as conductivity (insulators near
 10^-14 S/m, silver-filled plastics around 10^2 to 10^5), storing its
 logarithm keeps the small values from being lost; if you do, the
 namespace's definition must say so.
+
+A vector property is made like a color: a vector VDB with the entry's
+name, or three scalar volumes with that name plus `.x`, `.y` and `.z`
+(or `.r`, `.g` and `.b`), on the same voxels. It's stored as RGB
+images, and its three components share one range, from the lowest
+value of any of them to the highest (a 3mf function turns all its
+channels back with the same numbers). So when one component spans far
+less than the others, it keeps fewer distinct steps. With 16-bit
+images that's rarely a problem; where it is, write the components as
+three scalar properties with names of their own instead.
+[Node:sop/hdk_read3mf] reads a vector property back as three volumes,
+`.x`, `.y` and `.z`, so a Property entry with the name they share
+writes it back the same.
+
+Both forms give the same file, so use whichever your network already
+makes. Three Houdini volumes are written whole, every voxel. A VDB is
+written over its active voxels plus one voxel all round, which keeps
+files small for a field that matters in only part of a large object;
+but voxels in that region that aren't active are written as the VDB's
+background value, usually 0. Make sure that's a value you mean (for a
+logarithm of conductivity, 0 is 1 S/m), or that the active voxels
+cover the object. The same goes for color and material volumes.
 
 A file with a required property marks the Volumetric Extension as
 required, so a program that doesn't know the extension refuses the
@@ -277,8 +301,7 @@ Each item below says what happens when the input is affected.
 
 - Volumes. Level sets, color, properties and material mixtures made
   of image stacks are written; implicit functions (3mf Implicit
-  Extension) are not yet. A property is currently one value per point
-  (a scalar volume), not a vector. Volumes inside packed primitives
+  Extension) are not yet. Volumes inside packed primitives
   stop the save with an error; unpack them first. A volume whose voxels aren't evenly
   spaced (a frustum-shaped volume, for example) can't be described in
   a 3mf file, and stops the save with an error; resample it first.
@@ -563,8 +586,9 @@ Volumes:
 
         For Color, this is the name of a vector volume, or the name
         that three volumes share before their `.x`, `.y` and `.z` (or
-        `.r`, `.g` and `.b`). For Property and Material, scalar
-        volumes.
+        `.r`, `.g` and `.b`). For Property, a scalar volume, or a
+        vector property named in the same ways as a color. For
+        Material, scalar volumes.
 
     Role:
         #id: volumeRole#
@@ -578,9 +602,9 @@ Volumes:
         * Color: linear `Cd`, written as color throughout the inside
           of the object with the same `object_id`, or of every object
           for id 0. See Volumetric Color, above.
-        * Property: a scalar volume of a named property, such as
-          conductivity, throughout the inside of those objects. See
-          Properties, above.
+        * Property: a scalar or vector volume of a named property,
+          such as conductivity, throughout the inside of those
+          objects. See Properties, above.
         * Material: a scalar volume of one printing material's share
           of the mix (0 to 1) throughout the inside of those objects.
           See Material Mixtures, above.
