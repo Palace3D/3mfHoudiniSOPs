@@ -32,7 +32,8 @@
  * The Read3mf SOP.  This SOP reads in a geometry from the filesystem in the 3mf format.
  * We try to adhere to The 3mf Core Specification and most of the 3mf Materials
  * Specification: https://github.com/3mfconsortium
- * Level sets of the 3mf Volumetric Extension come in as Houdini volumes:
+ * Level sets, volumetric color, properties and material mixtures of the 3mf Volumetric Extension come in as
+ * Houdini volumes:
  * https://github.com/3MFConsortium/spec_volumetric
  */
 
@@ -54,6 +55,7 @@
 #include <sstream>
 #include <iostream>
 #include <SOP/SOP_Node.h>
+#include <GEO/GEO_PrimVolume.h>
 #include "tinyxml2.h"
 #include <atomic>
 #include <UT/UT_Vector.h>
@@ -573,18 +575,47 @@ namespace HDK_Sample {
             int             tile[3] = {0, 0, 0};        // tilestyle u, v, w: 0 wrap (default), 1 mirror, 2 clamp
         };
 
-        // 3mf Volumetric Extension: a <volumedata>. Only its <color> is read.
+        // 3mf Volumetric Extension: where an element of a <volumedata> (a <color>, <property> or <materialmapping>)
+        // takes its values from: a function, its output (channel), and the transform from object coordinates to the
+        // function's (UVW)
+        struct VolumeFieldRef {
+            int             functionId = -1;
+            std::string     channel;
+            UT_Matrix4      transform;
+        };
+
+        // 3mf Volumetric Extension: a <property> of a <volumedata>
+        struct VolumePropertyInfo {
+            VolumeFieldRef  field;
+            std::string     name;           // its local name, e.g. "conductivity"
+            std::string     qualifiedName;  // as the file has it, e.g. "pr1:conductivity"
+            std::string     namespaceURI;   // the namespace its prefix is declared for
+            bool            required = false;
+        };
+
+        // 3mf Volumetric Extension: a <volumedata>: its <color>, its <composite> (a mix of the base materials of one
+        // <basematerials>, one mapping per base, in order) and its <property> elements
         struct VolumeDataInfo {
-            bool            hasColor = false;
-            int             colorFunctionId = -1;
-            std::string     colorChannel;
-            UT_Matrix4      colorTransform;                 // object coordinates to the function's (UVW)
+            bool                                hasColor = false;
+            VolumeFieldRef                      color;
+            int                                 compositeBaseId = -1;   // -1: no composite
+            std::vector<VolumeFieldRef>         materialMappings;
+            std::vector<VolumePropertyInfo>     properties;
+        };
+
+        // A base material's name and display color (decoded from sRGB with Convert sRGB)
+        struct BaseMaterialInfo {
+            std::string     name;
+            PixelColor      displayColor;
         };
 
         // key: resource id, value: the image3d, function or volume data
         std::unordered_map<int, Image3DData>            image3dDict;
         std::unordered_map<int, FunctionFromImageData>  functionDict;
         std::unordered_map<int, VolumeDataInfo>         volumeDataDict;
+        // key: basematerials id, value: its bases' names and display colors. Read in the geometry pass, whatever
+        // Only Geometry says, for volumetric composites (basematDict holds the colors, for the surface pass).
+        std::unordered_map<int, std::vector<BaseMaterialInfo>>  baseMaterialDict;
 
         // The build items in the order the file lists them: the object each places, and its transform
         std::vector<std::pair<int, UT_Matrix4>>  buildItems;
@@ -632,7 +663,13 @@ namespace HDK_Sample {
         SOP_Read3mf::ErrorCode      handleFunctionFromImage3D(tinyxml2::XMLElement* element);
         SOP_Read3mf::ErrorCode      handleLevelSet(tinyxml2::XMLElement* element, const int objID);
         SOP_Read3mf::ErrorCode      handleVolumeData(tinyxml2::XMLElement* element);
-        SOP_Read3mf::ErrorCode      addColorVolumes(const int objID, const int volumeDataId, const UT_BoundingBox& box);
+        SOP_Read3mf::ErrorCode      addVolumeData(const int objID, const int volumeDataId, const UT_BoundingBox& box);
+        SOP_Read3mf::ErrorCode      addFieldVolumes(const int objID, const VolumeFieldRef& field,
+            const UT_BoundingBox& box, const std::vector<std::string>& names, bool clamp01, const std::string& what,
+            std::vector<GEO_PrimVolume*>& made);
+        SOP_Read3mf::ErrorCode      readFieldRef(tinyxml2::XMLElement* element, const std::string& what,
+            VolumeFieldRef& field);
+        void                        handleBasematerialNames(tinyxml2::XMLElement* element);
         SOP_Read3mf::ErrorCode      loadImageChannels(const Image3DData& image, const std::vector<int>& channels,
             std::vector<std::vector<float>>& stacks, const std::string& what);
         SOP_Read3mf::ErrorCode      handleVertices(tinyxml2::XMLElement* element, int& numVertices, const int objID);

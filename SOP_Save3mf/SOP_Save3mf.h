@@ -32,7 +32,7 @@
  * The Save3mf SOP.  This SOP saves a geometry to the filesystem in the 3mf format.
  * We try to adhere to The 3mf Core Specification and most of the 3mf Materials
  * Specification: https://github.com/3mfconsortium
- * Signed distance volumes are written as level sets of the 3mf Volumetric Extension:
+ * Volumes are written with the 3mf Volumetric Extension (level sets, color, properties, material mixtures):
  * https://github.com/3MFConsortium/spec_volumetric
  */
 
@@ -43,6 +43,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <unordered_map>
+#include <map>
 #include <vector>
 #include <string>
 #include <array>
@@ -52,6 +53,7 @@
 #include <SOP/SOP_Node.h>
 #include <GU/GU_DetailHandle.h>
 #include <UT/UT_Matrix4.h>
+#include <UT/UT_Vector3.h>
 
 //
 // Utility function for logging debug info
@@ -133,7 +135,9 @@ private:
     //      name attribute; Mesh Name and File Name defaults changed (empty, and $HIP/my-model.3mf)
     // 4.0: volumes (VDB or Houdini volumes) named in the Volumes list written with the 3mf Volumetric Extension:
     //      signed distance volumes as level set objects, color volumes as volumetric color of meshes and level
-    //      sets, with their voxels as PNG image stacks under /3D/volumetric/
+    //      sets, volumes as properties (<v:property>) and as material mixtures (<v:composite> of base materials),
+    //      one <v:volumedata> per object combining them, with their voxels as PNG image stacks under /3D/volumetric/;
+    //      a mesh with volume data and no surface color of its own gets no pid, so no default color covers its surface
     static constexpr const char*    EXPORTER_VERSION = "4.0";
     // Color for default object-level property, unless discovered otherwise
     static constexpr std::array<int, 3>    DEFAULT_COLOR = {0xff, 0xff, 0xff};
@@ -159,6 +163,7 @@ private:
     void                OBJECTATTRIB(std::string& my_attrib, fpreal t) { UT_StringHolder result; evalString(result, "objectAttrib", 0, t); my_attrib = result.toStdString(); return;}
     int                 VOLUMEBITDEPTH(fpreal t) { return evalInt("volumeBitDepth", 0, t) == 0 ? 8 : 16; }
     fpreal              DISTANCERANGE(fpreal t) { return evalFloat("distanceRange", 0, t); }
+    bool                REQUIREVOLUMETRIC(fpreal t) { return evalInt("requireVolumetric", 0, t); }
     std::string         filename;
     std::string         mesh;
     bool                flip = true;
@@ -177,16 +182,26 @@ private:
     bool                splitObjects = false;
     std::string         objectAttrib;
     bool                allowPacked = false;
-    // The Volumes list: which volumes to write, and as what
-    enum class VolumeRole { LEVELSET = 0, COLOR = 1 };
+    // The Volumes list: which volumes to write, and as what. The values are the Role menu's entries, in order.
+    enum class VolumeRole { LEVELSET = 0, COLOR = 1, PROPERTY = 2, MATERIAL = 3 };
     struct VolumeEntry {
         std::string     pattern;    // names to match, as for namePatternMatch()
         VolumeRole      role = VolumeRole::LEVELSET;
+        // Property: its name (an XML name, optionally with a prefix: p3d:conductivity), the namespace URI it's defined
+        // in, and whether it's required. An empty name or namespace is taken from the volume (its name, its property_namespace attribute).
+        std::string     propertyName;
+        std::string     propertyNamespace;
+        bool            propertyRequired = true;
+        // Material: the base material's name and display color (linear, as Houdini colors are). An empty name means
+        // both come from the volume (its base_material and base_displaycolor attributes, or else its name).
+        std::string     baseName;
+        UT_Vector3      displayColor = UT_Vector3(0.5f, 0.5f, 0.5f);
     };
     std::vector<VolumeEntry>    volumeEntries;
     void                gatherVolumeEntries(fpreal t);
     int                 volumeBitDepth = 16;    // 8 or 16 bits per voxel in the PNG image stacks
     fpreal              distanceRange = 0.0;    // 0: the volume's own range of values; otherwise +/- this
+    bool                requireVolumetric = false;  // mark the Volumetric Extension required for any volume data
 
     // Errors and warnings from the last save, put back on the node on each cook that doesn't save
     std::vector<std::string>    lastSaveErrors;
@@ -243,18 +258,37 @@ private:
         std::string             name;
     };
 
-    // A color volume of the input written as volumetric color (3mf Volumetric Extension): one vector volume (a
-    // VDB) or three scalar volumes (name.x, .y and .z, or .r, .g and .b), the object id it colors (0 = every
-    // object that can have it), and once written, its <v:volumedata> id
-    struct ColorPart {
+    // A volume of the input written as volume data of objects (3mf Volumetric Extension): a color (one vector
+    // VDB, or three scalar volumes name.x, .y and .z, or .r, .g and .b), a property (one scalar volume) or a
+    // material's mixing contribution (one scalar volume). fileId is the object id it applies to (0 = every object
+    // that has none of its own). Once its image stack is written (writeFieldVolume()), functionId, transform and
+    // minFeatureSize say how a <v:color>, <v:property> or <v:materialmapping> refers to it.
+    struct FieldPart {
+        VolumeRole              role = VolumeRole::COLOR;
         std::vector<GA_Offset>  prims;
         std::string             volumeName;
         int                     fileId = 0;
-        int                     volumeDataId = 0;
+        // Property: its name without a prefix, the prefix asked for (empty: one is chosen), and its namespace URI
+        std::string             propertyName;
+        std::string             propertyPrefix;
+        std::string             propertyNamespace;
+        bool                    propertyRequired = true;
+        // Material
+        std::string             baseName;
+        UT_Vector3              displayColor = UT_Vector3(0.5f, 0.5f, 0.5f);
+        // Set by writeFieldVolume()
+        int                     functionId = 0;
+        std::string             transform;
+        double                  minFeatureSize = 0.0;
         bool                    used = false;
     };
-    std::vector<ColorPart>      colorParts;
-    int                         colorDataFor(int objId);
+    std::vector<FieldPart>      fieldParts;
+    // Volume data already written, by the field parts it combines (see volumeDataFor()), so objects with the same
+    // combination share one <v:volumedata>
+    std::map<std::vector<size_t>, int>  volumeDataIds;
+    // Property namespace URI -> the prefix it's declared with on <model>
+    std::map<std::string, std::string>  propertyPrefixes;
+    int                         volumeDataFor(int objId);
 
     // Image sheets (PNG files) written for level sets and colors during this save, as paths inside the package without the
     // leading slash (e.g. "3D/volumetric/surface_5/sheet0000.png"). The files themselves are in tmpDir.
@@ -305,6 +339,12 @@ private:
 
     // What to use for the default color on the model. Not sure I have to do this.
     int             defaultColorResource = -1;
+    // Where defaultColor() wrote the default white color group in modelOutput, and whether any object or triangle
+    // refers to it. Unused (every mesh has volume data and no color), it's taken out again, so a reader doesn't
+    // take the file for one with colors.
+    size_t          defaultColorPos = std::string::npos;
+    size_t          defaultColorLength = 0;
+    bool            defaultColorUsed = false;
 
     // In order of prim number, which texture (resourceId) does this prim have? -1 means none.
     std::vector<int>    primTexts;
@@ -348,14 +388,14 @@ private:
     SOP_Save3mf::ErrorCode  gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& levelsets,
                                 std::vector<GA_Offset>& volumePrims);
     SOP_Save3mf::ErrorCode  writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& objId);
-    SOP_Save3mf::ErrorCode  writeColorVolume(const GU_Detail* gdp, ColorPart& part);
+    SOP_Save3mf::ErrorCode  writeFieldVolume(const GU_Detail* gdp, FieldPart& part);
     void                    writeImageStack(int imageId, const std::string& name, const int count[3],
                                 const std::vector<std::string>& sheets);
     SOP_Save3mf::ErrorCode  buildModel(const GU_Detail* gdp);
     SOP_Save3mf::ErrorCode  write3mfItem(const GU_Detail* gdp, int objectId);
     SOP_Save3mf::ErrorCode  write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::string& objName,
                                 const std::vector<GA_Offset>* prims, const UT_Matrix4D* xform = nullptr,
-                                bool volumeColor = false);
+                                bool volumeData = false);
     SOP_Save3mf::ErrorCode  checkPrimitives(const GU_Detail* gdp, const std::string& where);
     SOP_Save3mf::ErrorCode  gatherObjects(const GU_Detail* gdp, const std::vector<GA_Offset>& prims,
                                 std::vector<ObjectPart>& parts);

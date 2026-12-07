@@ -42,6 +42,7 @@
 #include <OP/OP_AutoLockInputs.h>
 #include <OP/OP_OperatorTable.h>
 #include <PRM/PRM_Include.h>
+#include <PRM/PRM_Conditional.h>
 #include <UT/UT_DSOVersion.h>
 #include <UT/UT_Matrix3.h>
 #include <UT/UT_Matrix4.h>
@@ -138,6 +139,7 @@ static PRM_Name names[] = {
     PRM_Name("volumes", "Volumes"),                         // The Volumes list: volumes to write, and as what
     PRM_Name("volumeBitDepth", "Bit Depth"),                // Bits per voxel in the volumes' PNG images
     PRM_Name("distanceRange", "Distance Range"),            // Distances kept in the level sets (0 = all)
+    PRM_Name("requireVolumetric", "Require Volumetric Extension"), // Mark the extension required for any volume data
 };
 
 // Bit Depth menu
@@ -148,23 +150,46 @@ static PRM_Name     bitDepthChoices[] = {
 };
 static PRM_ChoiceList   bitDepthMenu(PRM_CHOICELIST_SINGLE, bitDepthChoices);
 
-// The Volumes list: one entry per name pattern, each with a role. (# is replaced by the entry's number.)
+// The Volumes list: one entry per name pattern, each with a role, and for Property and Material the fields that
+// role needs, shown only for it. (# is replaced by the entry's number.)
 static PRM_Name     volumeEntryNames[] = {
     PRM_Name("volumeName#", "Volume Name"),
     PRM_Name("volumeRole#", "Role"),
+    PRM_Name("propertyName#", "Property Name"),
+    PRM_Name("propertyNamespace#", "Namespace"),
+    PRM_Name("propertyRequired#", "Required"),
+    PRM_Name("materialName#", "Base Name"),
+    PRM_Name("materialColor#", "Display Color"),
 };
+// New roles go at the end, so the role saved with an existing scene keeps its meaning.
 static PRM_Name     volumeRoleChoices[] = {
     PRM_Name("levelset", "Level Set"),
     PRM_Name("color", "Color"),
+    PRM_Name("property", "Property"),
+    PRM_Name("material", "Material"),
     PRM_Name(0),
 };
 static PRM_ChoiceList   volumeRoleMenu(PRM_CHOICELIST_SINGLE, volumeRoleChoices);
 static PRM_Default  volumeNameDefault(0, "surface"); // The name VDB from Polygons and IsoOffset give an SDF
 static PRM_Default  volumeRoleDefault(0);            // Level Set
 static PRM_Default  volumesCountDefault(1);          // One entry: surface, as a level set
+static PRM_Default  propertyNameDefault(0, "");      // empty: the volume's name
+static PRM_Default  propertyNamespaceDefault(0, ""); // empty: the volume's property_namespace attribute
+static PRM_Default  propertyRequiredDefault(1);      // design intent MUST be marked required (Volumetric Extension)
+static PRM_Default  materialNameDefault(0, "");      // empty: the volume's base_material attribute, or its name
+static PRM_Default  materialColorDefaults[] = { PRM_Default(0.5), PRM_Default(0.5), PRM_Default(0.5) };
+// Fields shown only for one role. Conditions in one pair of braces must all hold, so each is hidden only when the
+// Role is neither the menu's index (2 Property, 3 Material) nor its token, whichever Houdini compares a menu by.
+static PRM_Conditional  propertyOnly("{ volumeRole# != 2 volumeRole# != \"property\" }", PRM_CONDTYPE_HIDE);
+static PRM_Conditional  materialOnly("{ volumeRole# != 3 volumeRole# != \"material\" }", PRM_CONDTYPE_HIDE);
 static PRM_Template volumeEntryTemplates[] = {
-    PRM_Template(PRM_STRING,    1, &volumeEntryNames[0], &volumeNameDefault, 0, 0, 0, 0, 1, "Names of the volumes (VDB or Houdini volumes, by their name attribute) this entry writes. Space-separated, with * and ? wildcards and ^ to exclude, e.g. surface or body*. For Color, a vector volume with this name, or three volumes with this name plus .x, .y, .z (or .r, .g, .b), e.g. Cd."),
-    PRM_Template(PRM_ORD,       1, &volumeEntryNames[1], &volumeRoleDefault, &volumeRoleMenu, 0, 0, 0, 1, "What the volumes are written as. Level Set: a signed distance field (negative inside) written as an object whose shape is its zero surface. Color: linear Cd written as volumetric color of the objects with the same object id (or of every object, for id 0)."),
+    PRM_Template(PRM_STRING,    1, &volumeEntryNames[0], &volumeNameDefault, 0, 0, 0, 0, 1, "Names of the volumes (VDB or Houdini volumes, by their name attribute) this entry writes. Space-separated, with * and ? wildcards and ^ to exclude, e.g. surface or body*. For Color, a vector volume with this name, or three volumes with this name plus .x, .y, .z (or .r, .g, .b), e.g. Cd. For Property and Material, scalar volumes."),
+    PRM_Template(PRM_ORD,       1, &volumeEntryNames[1], &volumeRoleDefault, &volumeRoleMenu, 0, 0, 0, 1, "What the volumes are written as. Level Set: a signed distance field (negative inside) written as an object whose shape is its zero surface. Color: linear Cd, the color throughout the inside of the objects with the same object id (or of every object, for id 0). Property: a value of a named physical property, such as conductivity, throughout the inside of those objects. Material: how much of one printing material goes into the mix at each point inside those objects (0 to 1)."),
+    PRM_Template(PRM_STRING,    1, &volumeEntryNames[2], &propertyNameDefault, 0, 0, 0, 0, 1, "The property's name, e.g. conductivity: letters, digits, _, - and ., not starting with a digit. Optionally with a prefix and a colon, e.g. p3d:conductivity, to choose the abbreviation the file uses for the Namespace (otherwise pr1, pr2 and so on); m, p, v, i and names starting with xml are taken. Empty: the volume's property_name attribute (Read3mf sets it), or else the volume's own name. Its meaning and units are whatever the Namespace defines.", &propertyOnly),
+    PRM_Template(PRM_STRING,    1, &volumeEntryNames[3], &propertyNamespaceDefault, 0, 0, 0, 0, 1, "The URI of the namespace that defines the property, e.g. http://www.example.com/3mf/properties/2026/12. No 3mf extension defines property names yet, so use your own (or your printer maker's), and agree with whoever prints the file what it means: the property's meaning, units and how it combines with color and materials are up to the namespace's owner. Empty: the volume's property_namespace attribute, which Read3mf sets.", &propertyOnly),
+    PRM_Template(PRM_TOGGLE,    1, &volumeEntryNames[4], &propertyRequiredDefault, 0, 0, 0, 0, 1, "Mark the property as required: the design needs it, and a program that can't honor it must warn. On (the default), as the Volumetric Extension says it MUST be for any property the design depends on. A file with a required property also marks the Volumetric Extension as required, so programs that don't know the extension refuse the file rather than print it without the property.", &propertyOnly),
+    PRM_Template(PRM_STRING,    1, &volumeEntryNames[5], &materialNameDefault, 0, 0, 0, 0, 1, "The name of the printing material, as the printer should know it, e.g. PA12 or Silver-filled PA12. Empty: the volume's base_material attribute (Read3mf sets it, along with base_displaycolor), or else the volume's name, with the Display Color below.", &materialOnly),
+    PRM_Template(PRM_RGB,       3, &volumeEntryNames[6], materialColorDefaults, 0, 0, 0, 0, 1, "The color software shows the material in (the base material's displaycolor). It doesn't say what color the material prints. Encoded as sRGB with Convert sRGB, as surface colors are. Used when Base Name is set, or when the volume has no base_displaycolor attribute.", &materialOnly),
     PRM_Template(),
 };
 
@@ -213,8 +238,9 @@ SOP_Save3mf::myTemplateList[] = {
     PRM_Template(PRM_TOGGLE,    1, &names[12], &splitn, 0, 0, 0, 0, 1, "Write one 3mf object per distinct value of the Object Attribute, instead of a single object for the whole input."),
     PRM_Template(PRM_STRING,    1, &names[13], &objectattribn, 0, 0, 0, 0, 1, "Primitive attribute holding each primitive's object id. With an integer attribute, the values (1 or greater) become the objects' ids in the file: with Split into Objects on, one object per value; with it off, the single object takes the first primitive's value. A string attribute can be used for splitting, with the objects numbered automatically. The default, object_id, is the attribute Read3mf adds."),
     PRM_Template(PRM_TOGGLE,    1, &names[14], &allowpackedn, 0, 0, 0, 0, 1, "Write packed primitives as 3mf instances: each distinct packed geometry is written once, as an object, and each packed primitive becomes a build item placing it with its transform. Packs inside packs become 3mf components. Off: packed primitives are an error; unpack them first."),
-    PRM_Template(PRM_MULTITYPE_LIST, volumeEntryTemplates, 1, &names[19], &volumesCountDefault, 0, 0, "Volumes to write with the 3mf Volumetric Extension, one entry per name: signed distance volumes as level set objects, color volumes as volumetric color. Volumes not named here are left out, with a warning."),
-    PRM_Template(PRM_ORD,       1, &names[20], &bitdepthn, &bitDepthMenu, 0, 0, 0, 1, "Bits per voxel in the PNG images that hold the level sets. 16-bit (the default, and what the 3mf Volumetric Extension recommends) keeps distances to 1/65535 of the stored range; 8-bit to 1/255 of it, which is only enough with a small Distance Range."),
+    PRM_Template(PRM_MULTITYPE_LIST, volumeEntryTemplates, 1, &names[19], &volumesCountDefault, 0, 0, "Volumes to write with the 3mf Volumetric Extension, one entry per name: signed distance volumes as level set objects; color, property and material volumes as what fills the objects with the same object id. Volumes not named here are left out, with a warning."),
+    PRM_Template(PRM_TOGGLE,    1, &names[22], PRMzeroDefaults, 0, 0, 0, 0, 1, "Mark the 3mf Volumetric Extension as required whenever the file has volume data (color, materials or properties), so a program that doesn't understand the extension refuses the file instead of printing the meshes without it. Turn it on when the part doesn't work or look right without its volume data, e.g. a conductive trace. Off (the default): only level sets and required properties mark it required, and other volume data is optional."),
+    PRM_Template(PRM_ORD,       1, &names[20], &bitdepthn, &bitDepthMenu, 0, 0, 0, 1, "Bits per voxel in the PNG images that hold the volumes. 16-bit (the default, and what the 3mf Volumetric Extension recommends) keeps values to 1/65535 of the stored range; 8-bit to 1/255 of it, which is only enough for level sets with a small Distance Range, and makes dark linear colors coarse."),
     PRM_Template(PRM_FLT,       1, &names[21], &distancerangen, 0, &distanceRangeRange, 0, 0, 1, "0 (the default): store the volume's whole range of values. Otherwise distances are clamped to plus or minus this (in model units, millimeters), so the stored steps are finer. Only the values near the surface shape it, so 3 to 5 voxel sizes is plenty; less than 2 voxel sizes can make the surface lumpy. Mostly useful with 8-bit."),
     PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf output file. The default, $HIP/my-model.3mf, writes it next to the hip file. If this parameter is empty and a detail string attribute out_filename is set, then that attribute value will be used."),
     PRM_Template(PRM_STRING,	1, &names[5], &meshn, 0, 0, 0, 0, 1, "Optional name for the objects in the 3mf file. Empty (the default): each object is named by its mesh_name primitive attribute, which Read3mf writes. Set: this name is given to every object, and any mesh_name attribute is ignored, with a warning. Handy for a model with a single object."),
@@ -416,6 +442,41 @@ namePatternMatch(const std::string& patterns, const std::string& name) {
         }
     }
     return matched;
+}
+
+
+//
+// text without the spaces, tabs and line breaks at its start and end
+//
+static std::string
+trimmed(const std::string& text) {
+    const char* space = " \t\r\n";
+    const size_t first = text.find_first_not_of(space);
+    if (first == std::string::npos) {
+        return std::string();
+    }
+    return text.substr(first, text.find_last_not_of(space) - first + 1);
+}
+
+
+//
+// True if text can be the local part of an XML qualified name (an NCName), as a 3mf property name must be: letters,
+// digits, '_', '-' and '.', not starting with a digit, '-' or '.'. Bytes beyond ASCII (letters of other alphabets in
+// UTF-8) are allowed.
+//
+static bool
+isXmlName(const std::string& text) {
+    if (text.empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < text.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        const bool letter = std::isalpha(c) || c == '_' || c >= 0x80;
+        if (i == 0 ? !letter : !(letter || std::isdigit(c) || c == '-' || c == '.')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 
@@ -837,6 +898,9 @@ SOP_Save3mf::clearData() {
     this->hasFileTexture = false;
     this->colorType = ColorTypes::NONE;
     this->defaultColorResource = -1;
+    this->defaultColorPos = std::string::npos;
+    this->defaultColorLength = 0;
+    this->defaultColorUsed = false;
     this->primTexts.clear();
     this->primTextGroup.clear();
     this->primTextDict.clear();
@@ -851,7 +915,9 @@ SOP_Save3mf::clearData() {
     this->lastSaveWarnings.clear();
     this->packedHandles.clear();
     this->volumeSheets.clear();
-    this->colorParts.clear();
+    this->fieldParts.clear();
+    this->volumeDataIds.clear();
+    this->propertyPrefixes.clear();
 
     return ErrorCode::SUCCESS;
 }
@@ -1021,6 +1087,7 @@ SOP_Save3mf::cookMySop(OP_Context &context)
     this->gatherVolumeEntries(t);
     this->volumeBitDepth = this->VOLUMEBITDEPTH(t);
     this->distanceRange = this->DISTANCERANGE(t);
+    this->requireVolumetric = this->REQUIREVOLUMETRIC(t);
 
     LOG_DEBUG(this->debug, "Entering cookMySop");
 
@@ -1341,9 +1408,17 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
     // The production extension seems to be necessary for the UUIDs the spec requests.
     // writeHeader() initiates the model info pushed to our 3mf string modelOutput with
     // the <model> keyword.
-    // Level sets need the Volumetric Extension marked as required; colors alone don't (Volumetric Extension, 1):
-    // a program that doesn't know the extension can still print the meshes, just without the color.
-    this->writeHeader(true, false, true, !levelsets.empty() || !this->colorParts.empty(), !levelsets.empty());
+    // Level sets need the Volumetric Extension marked as required; color, materials and properties alone don't
+    // (Volumetric Extension, 1): a program that doesn't know the extension can still print the meshes, just without
+    // them. A property marked required is part of the design, though, so then the extension is marked required too:
+    // a program that doesn't know it then refuses the file instead of printing it without the property. So does
+    // any volume data with Require Volumetric Extension on, for parts that don't work without it.
+    bool requireExtension = this->requireVolumetric && !this->fieldParts.empty();
+    for (const FieldPart &part : this->fieldParts) {
+        requireExtension = requireExtension || (part.role == VolumeRole::PROPERTY && part.propertyRequired);
+    }
+    this->writeHeader(true, false, true, !levelsets.empty() || !this->fieldParts.empty(),
+                      !levelsets.empty() || requireExtension);
 
     // The beginning of the actual model section in 3mf.
     this->modelOutput.append("<resources>\n");
@@ -1367,9 +1442,9 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
     // Create a default color group and color if needed.
     this->defaultColor(geo);
 
-    // Volumetric colors, before the objects that refer to them
-    for (ColorPart &part : this->colorParts) {
-        if ((myError = this->writeColorVolume(input, part)) != ErrorCode::SUCCESS) {
+    // The image stacks of colors, properties and materials, before the volume data and objects that refer to them
+    for (FieldPart &part : this->fieldParts) {
+        if ((myError = this->writeFieldVolume(input, part)) != ErrorCode::SUCCESS) {
             return myError;
         }
     }
@@ -1432,26 +1507,33 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
         }
         items.push_back({levelSetId, SOP_Save3mf::TRANSFORM_TRIVIAL});
     }
-    // Colors only apply to objects in the input's own coordinates: an instanced (packed) object's mesh is in the
-    // packed geometry's coordinates, and every placement of it shares one color.
-    for (const ColorPart &part : this->colorParts) {
-        if (!part.used && part.fileId > 0) {
+    // Volume data only applies to objects in the input's own coordinates: an instanced (packed) object's mesh is
+    // in the packed geometry's coordinates, and every placement of it shares one mesh.
+    for (const FieldPart &part : this->fieldParts) {
+        if (part.used) {
+            continue;
+        }
+        const std::string which = (part.role == VolumeRole::COLOR) ? "color" : (part.role == VolumeRole::MATERIAL)
+            ? "material" : "property";
+        const std::string volume = "The " + which + " volume '" + part.volumeName + "'";
+        if (part.fileId > 0) {
             bool packed = false;
             for (const PackedGeo &g : geos) {
                 packed = packed || g.fileId == part.fileId;
             }
-            this->saveWarning("The color volume '" + part.volumeName + "' colors object " + std::to_string(part.fileId)
-                + (packed ? std::string(", which is an instanced (packed) object. Volumetric color can only be "
-                    "written for objects that aren't packed, so it wasn't used.")
+            this->saveWarning(volume + " applies to object " + std::to_string(part.fileId)
+                + (packed ? std::string(", which is an instanced (packed) object. Volume data can only be written "
+                    "for objects that aren't packed, so it wasn't used.")
                           : std::string(", but there's no such object (mesh or level set), so it wasn't used.")));
-        } else if (!part.used) {
-            this->saveWarning("The color volume '" + part.volumeName + "' colors every object (object id 0), but "
-                "there are no objects it can color (meshes not inside packed primitives, or level sets).");
+        } else {
+            this->saveWarning(volume + " applies to every object (object id 0), but every object it could apply "
+                "to has its own, or there are none (meshes not inside packed primitives, or level sets), so it "
+                "wasn't used.");
         }
     }
-    if (!this->colorParts.empty() && !geos.empty()) {
-        this->saveWarning("Volumetric color isn't written for instanced (packed) objects, since every placement of "
-            "an instance shares one mesh. Unpack them to color them.");
+    if (!this->fieldParts.empty() && !geos.empty()) {
+        this->saveWarning("Volume data (color, materials, properties) isn't written for instanced (packed) objects, "
+            "since every placement of an instance shares one mesh. Unpack them to give them volume data.");
     }
     if (items.empty()) {
         this->saveError("There's no geometry to save.");
@@ -1459,6 +1541,11 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
     }
 
     // End of the model information
+    // The default color group, if nothing refers to it (every mesh has volume data and no color of its own): taken
+    // out, so the file doesn't look as if it has colors (Read3mf would color every triangle white from it)
+    if (this->defaultColorPos != std::string::npos && !this->defaultColorUsed) {
+        this->modelOutput.erase(this->defaultColorPos, this->defaultColorLength);
+    }
     this->modelOutput.append("</resources>\n");
 
     // Write the build items -- build transforms, etc. Every object to print must be placed by an item, or
@@ -1498,7 +1585,10 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
 // they use, renumbered from 0 since each 3mf object numbers its own vertices. Colors and texture
 // coordinates are looked up by the primitive's index in the whole input, so they need no renumbering.
 //
-// With volumeColor, the mesh refers to the volumetric color for its object id, if there is one (colorDataFor()).
+// With volumeData, the mesh refers to the volume data (color, materials, properties) for its object id, if there is
+// any (volumeDataFor(), which writes it first). Such a mesh whose triangles have no color of their own (no Cd, no
+// textures) gets no pid at all, on the object or its triangles: the default white color would otherwise be a
+// surface property, which the Volumetric Extension lets override the volume data in a thin layer at the surface.
 //
 // If xform is given, the points are written transformed by it (used for mirrored packed instances, which are
 // written as objects of their own). A transform with a negative determinant turns the mesh inside out, so
@@ -1508,7 +1598,7 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
 //
 SOP_Save3mf::ErrorCode
 SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::string& objName,
-    const std::vector<GA_Offset>* prims, const UT_Matrix4D* xform, bool volumeColor) {
+    const std::vector<GA_Offset>* prims, const UT_Matrix4D* xform, bool volumeData) {
     LOG_DEBUG(this->debug, "Entering write3mfObjectMesh");
 
     // The winding to write: Flip Normals, reversed again for a mirroring transform. Texture coordinate
@@ -1541,15 +1631,22 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
         return (prims == nullptr) ? static_cast<int>(ptIndex) : localIndex[ptIndex];
     };
 
+    // Volume data, for an object in the input's own coordinates (volumeData) that volumes apply to. Written before
+    // the object, since it may write the volume data.
+    const int volumeDataId = volumeData ? this->volumeDataFor(objId) : 0;
+    const bool noSurfaceProperty = volumeDataId > 0 && this->colorType == ColorTypes::NONE && !this->hasFileTexture
+                                   && this->primColorDict.empty();
+
     // First add the object string with default property info
     std::string uuid_str = generatePseudoUUID();
     this->modelOutput.append("<object id=\"" + std::to_string(objId));
-    this->modelOutput.append("\"" + nameAttribute(objName) + " type=\"model\" pid=\"");
-    this->modelOutput.append(std::to_string(this->defaultColorResource));
-    this->modelOutput.append("\" pindex=\"0\" p:UUID=\"" + uuid_str + "\">\n");
+    this->modelOutput.append("\"" + nameAttribute(objName) + " type=\"model\"");
+    if (!noSurfaceProperty) {
+        this->modelOutput.append(" pid=\"" + std::to_string(this->defaultColorResource) + "\" pindex=\"0\"");
+        this->defaultColorUsed = true;
+    }
+    this->modelOutput.append(" p:UUID=\"" + uuid_str + "\">\n");
 
-    // Volumetric color, for an object in the input's own coordinates (volumeColor) that a color volume colors
-    const int volumeDataId = volumeColor ? this->colorDataFor(objId) : 0;
     if (volumeDataId > 0) {
         this->modelOutput.append(" <mesh v:volumeid=\"" + std::to_string(volumeDataId) + "\">\n");
     } else {
@@ -1719,9 +1816,12 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
             case ColorTypes::NONE:
                 {
                     st << "    <triangle v1=\"" << std::to_string(myPoints[0]) << "\" v2=\""
-                    << std::to_string(myPoints[1]) + "\" v3=\"" << std::to_string(myPoints[2])
-                    << "\" pid=\"" << std::to_string(this->defaultColorResource)
-                    << "\" p1=\"" << std::to_string(0) << "\"/>\n";
+                    << std::to_string(myPoints[1]) + "\" v3=\"" << std::to_string(myPoints[2]) << "\"";
+                    if (!noSurfaceProperty) {
+                        st << " pid=\"" << std::to_string(this->defaultColorResource) << "\" p1=\"0\"";
+                        this->defaultColorUsed = true;
+                    }
+                    st << "/>\n";
                     break;
                 }
             }
@@ -2338,7 +2438,8 @@ SOP_Save3mf::writeMirrored(const GU_Detail* work, std::vector<PackedGeo>& geos, 
 
 
 //
-// Read the Volumes list into volumeEntries.
+// Read the Volumes list into volumeEntries. Each entry has all the fields, whatever its role; only its role's are
+// used.
 //
 void
 SOP_Save3mf::gatherVolumeEntries(fpreal t) {
@@ -2351,31 +2452,141 @@ SOP_Save3mf::gatherVolumeEntries(fpreal t) {
         const int role = static_cast<int>(this->evalIntInst("volumeRole#", &instance, 0, t));
         VolumeEntry entry;
         entry.pattern = pattern.toStdString();
-        entry.role = (role == 1) ? VolumeRole::COLOR : VolumeRole::LEVELSET;
+        entry.role = (role == 1) ? VolumeRole::COLOR : (role == 2) ? VolumeRole::PROPERTY
+                   : (role == 3) ? VolumeRole::MATERIAL : VolumeRole::LEVELSET;
+        UT_String text;
+        this->evalStringInst("propertyName#", &instance, text, 0, t);
+        entry.propertyName = text.toStdString();
+        text = "";
+        this->evalStringInst("propertyNamespace#", &instance, text, 0, t);
+        entry.propertyNamespace = text.toStdString();
+        entry.propertyRequired = this->evalIntInst("propertyRequired#", &instance, 0, t) != 0;
+        text = "";
+        this->evalStringInst("materialName#", &instance, text, 0, t);
+        entry.baseName = text.toStdString();
+        for (int c = 0; c < 3; ++c) {
+            entry.displayColor[c] = static_cast<float>(this->evalFloatInst("materialColor#", &instance, c, t));
+        }
         this->volumeEntries.push_back(entry);
     }
 }
 
 
 //
-// The id of the <v:volumedata> holding the color for the object objId: a color volume whose object id is objId,
-// or else one whose object id is 0 (every object). 0 if there's none. Marks the color as used.
+// The id of the <v:volumedata> for the object objId, writing it (and the <basematerials> its composite uses) if
+// no object with the same combination has one yet; 0 if no field part applies to the object. What applies, of the
+// field parts whose image stacks have been written:
+//   Color:      the color volume for objId, or else the one for every object (id 0).
+//   Material:   the material volumes for objId, or if there are none, those for every object. Together they make
+//               the object's <v:composite>, with a <basematerials> of their base materials in the same order.
+//   Property:   the property volumes for objId, and those for every object whose property (namespace and name)
+//               objId doesn't have its own.
+// Marks the parts it uses as used. Must be called between objects, since it may write resources: before the
+// <object> that refers to the volume data.
 //
 int
-SOP_Save3mf::colorDataFor(int objId) {
-    for (ColorPart &part : this->colorParts) {
-        if (part.fileId > 0 && part.fileId == objId && part.volumeDataId > 0) {
-            part.used = true;
-            return part.volumeDataId;
+SOP_Save3mf::volumeDataFor(int objId) {
+    std::vector<FieldPart> &parts = this->fieldParts;
+    auto isFor = [&](const FieldPart& part, VolumeRole role, bool own) {
+        return part.role == role && part.functionId > 0 && (own ? (part.fileId > 0 && part.fileId == objId)
+                                                                 : part.fileId == 0);
+    };
+
+    std::vector<size_t> chosen; // composite materials first, then the color, then the properties (the schema's order)
+    for (int pass = 0; pass < 2 && chosen.empty(); ++pass) {
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (isFor(parts[i], VolumeRole::MATERIAL, pass == 0)) {
+                chosen.push_back(i);
+            }
         }
     }
-    for (ColorPart &part : this->colorParts) {
-        if (part.fileId == 0 && part.volumeDataId > 0) {
-            part.used = true;
-            return part.volumeDataId;
+    const size_t numMaterials = chosen.size();
+    int color = -1;
+    for (int pass = 0; pass < 2 && color < 0; ++pass) {
+        for (size_t i = 0; i < parts.size() && color < 0; ++i) {
+            if (isFor(parts[i], VolumeRole::COLOR, pass == 0)) {
+                color = static_cast<int>(i);
+            }
         }
     }
-    return 0;
+    if (color >= 0) {
+        chosen.push_back(static_cast<size_t>(color));
+    }
+    std::vector<size_t> own;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (isFor(parts[i], VolumeRole::PROPERTY, true)) {
+            own.push_back(i);
+        }
+    }
+    chosen.insert(chosen.end(), own.begin(), own.end());
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (!isFor(parts[i], VolumeRole::PROPERTY, false)) {
+            continue;
+        }
+        bool shadowed = false;
+        for (size_t o : own) {
+            shadowed = shadowed || (parts[o].propertyName == parts[i].propertyName
+                                    && parts[o].propertyNamespace == parts[i].propertyNamespace);
+        }
+        if (!shadowed) {
+            chosen.push_back(i);
+        }
+    }
+    if (chosen.empty()) {
+        return 0;
+    }
+    for (size_t i : chosen) {
+        parts[i].used = true;
+    }
+    auto found = this->volumeDataIds.find(chosen);
+    if (found != this->volumeDataIds.end()) {
+        return found->second;
+    }
+
+    // The base materials the composite mixes: one <base> per material volume, in the order of the mappings
+    int baseMaterialsId = 0;
+    if (numMaterials > 0) {
+        baseMaterialsId = this->resourceId++;
+        this->modelOutput.append("<basematerials id=\"" + std::to_string(baseMaterialsId) + "\">\n");
+        for (size_t m = 0; m < numMaterials; ++m) {
+            const FieldPart &part = parts[chosen[m]];
+            const std::array<float, 3> display = {part.displayColor[0], part.displayColor[1], part.displayColor[2]};
+            this->modelOutput.append(" <base name=\"" + xmlEscape(part.baseName) + "\" displaycolor=\"#"
+                + convertColor(display, this->convertSRGB) + "\"/>\n");
+        }
+        this->modelOutput.append("</basematerials>\n");
+    }
+
+    const int id = this->resourceId++;
+    this->volumeDataIds[chosen] = id;
+    this->modelOutput.append("<v:volumedata id=\"" + std::to_string(id) + "\">\n");
+    // Where the field is, for each element: its function and transform, and its voxel size as the feature size
+    auto fieldAttributes = [&](const FieldPart& part, const char* channel) {
+        return " functionid=\"" + std::to_string(part.functionId) + "\" channel=\"" + channel + "\" transform=\""
+            + part.transform + "\" minfeaturesize=\"" + numberString(part.minFeatureSize) + "\"";
+    };
+    if (numMaterials > 0) {
+        this->modelOutput.append(" <v:composite basematerialid=\"" + std::to_string(baseMaterialsId) + "\">\n");
+        for (size_t m = 0; m < numMaterials; ++m) {
+            this->modelOutput.append("  <v:materialmapping" + fieldAttributes(parts[chosen[m]], "red") + "/>\n");
+        }
+        this->modelOutput.append(" </v:composite>\n");
+    }
+    for (size_t c = numMaterials; c < chosen.size(); ++c) {
+        const FieldPart &part = parts[chosen[c]];
+        if (part.role == VolumeRole::COLOR) {
+            this->modelOutput.append(" <v:color" + fieldAttributes(part, "color") + "/>\n");
+        } else {
+            this->modelOutput.append(" <v:property" + fieldAttributes(part, "red") + " name=\""
+                + this->propertyPrefixes[part.propertyNamespace] + ":" + part.propertyName + "\" required=\""
+                + (part.propertyRequired ? "true" : "false") + "\"/>\n");
+        }
+    }
+    this->modelOutput.append("</v:volumedata>\n");
+    LOG_DEBUG(this->debug, "Wrote volume data " << id << " for object " << objId << ": " << numMaterials
+        << " material(s), " << (color >= 0 ? "a color, " : "no color, ") << (chosen.size() - numMaterials
+        - (color >= 0 ? 1 : 0)) << " propert(ies)");
+    return id;
 }
 
 
@@ -2385,23 +2596,38 @@ SOP_Save3mf::colorDataFor(int objId) {
 // deciding:
 //   Level Set: a scalar volume whose name matches becomes a LevelSetPart, written as a level set object.
 //   Color:     a vector volume (a VDB) whose name matches, or three scalar volumes whose names are a matching
-//              name plus .x, .y and .z (or .r, .g and .b), become a ColorPart (in colorParts).
+//              name plus .x, .y and .z (or .r, .g and .b), become a color FieldPart (in fieldParts).
+//   Property:  a scalar volume whose name matches becomes a property FieldPart, named by the entry's Property Name
+//              (or the volume's property_name attribute, or its name) in the entry's Namespace (or the volume's
+//              property_namespace attribute). Read3mf sets those attributes.
+//   Material:  a scalar volume whose name matches becomes a material FieldPart: one material's contribution to the
+//              mix, with the entry's Base Name and Display Color, or with the volume's base_material and
+//              base_displaycolor attributes (or its name and the Display Color) if Base Name is empty.
 // Volumes that match no entry are left out, with a warning.
 //
 // Ids follow the same rules as mesh objects: the Object Attribute's value on the volume primitive (if it's an
-// integer attribute). For a level set it's the object's id; for a color, the id of the object it colors. 0 means
-// "number it automatically" for a level set (merging a volume with geometry that has object_id gives the volume 0),
-// and "every object" for a color. A negative id is an error. A level set's name is the Mesh Name parameter, or else
-// the volume primitive's mesh_name attribute.
+// integer attribute). For a level set it's the object's id; for the others, the id of the object they apply to. 0
+// means "number it automatically" for a level set (merging a volume with geometry that has object_id gives the
+// volume 0), and "every object" for the others. A negative id is an error. A level set's name is the Mesh Name
+// parameter, or else the volume primitive's mesh_name attribute.
+//
+// Also gives each property namespace a prefix to declare on <model> (propertyPrefixes): the one written before a
+// colon in Property Name (or the property_name attribute), or else pr1, pr2 and so on.
 //
 SOP_Save3mf::ErrorCode
 SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& levelsets, std::vector<GA_Offset>& volumePrims) {
     levelsets.clear();
     volumePrims.clear();
-    this->colorParts.clear();
+    this->fieldParts.clear();
+    this->volumeDataIds.clear();
+    this->propertyPrefixes.clear();
 
     GA_ROHandleS name_h(gdp, GA_ATTRIB_PRIMITIVE, "name");
     GA_ROHandleS meshName_h(gdp, GA_ATTRIB_PRIMITIVE, "mesh_name");
+    GA_ROHandleS propertyName_h(gdp, GA_ATTRIB_PRIMITIVE, "property_name");
+    GA_ROHandleS propertyNamespace_h(gdp, GA_ATTRIB_PRIMITIVE, "property_namespace");
+    GA_ROHandleS baseMaterial_h(gdp, GA_ATTRIB_PRIMITIVE, "base_material");
+    GA_ROHandleV3 baseDisplayColor_h(gdp, GA_ATTRIB_PRIMITIVE, "base_displaycolor");
     GA_ROHandleS idStr_h;
     GA_ROHandleI idInt_h;
     if (!this->objectAttrib.empty()) {
@@ -2414,7 +2640,7 @@ SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& leve
             return std::string();
         }
         const UT_StringHolder &s = h.get(off);
-        return s.isstring() ? s.toStdString() : std::string();
+        return s.isstring() ? trimmed(s.toStdString()) : std::string();
     };
 
     // The id on a volume primitive; false (with an error on the node) if it's negative
@@ -2443,6 +2669,7 @@ SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& leve
         volumePrims.push_back(*it);
 
         const std::string volumeName = stringOf(name_h, *it);
+        const std::string shownName = volumeName.empty() ? std::string("(unnamed)") : volumeName;
         const GEO_PrimVDB* vdb = dynamic_cast<const GEO_PrimVDB*>(prim);
         const int tupleSize = vdb ? vdb->getTupleSize() : 1;
         // A scalar volume that's one component of a vector: its name without the .x/.y/.z (or .r/.g/.b)
@@ -2479,15 +2706,105 @@ SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& leve
                 matched = true;
                 break;
             }
+
+            if (entry.role == VolumeRole::PROPERTY || entry.role == VolumeRole::MATERIAL) {
+                if (!namePatternMatch(entry.pattern, volumeName)) {
+                    continue;
+                }
+                const bool isProperty = (entry.role == VolumeRole::PROPERTY);
+                const std::string what = std::string(isProperty ? "the property volume '" : "the material volume '")
+                    + shownName + "'";
+                if (tupleSize != 1) {
+                    this->saveError("The volume '" + shownName + "' matches a " + (isProperty ? "Property" : "Material")
+                        + " entry, but holds vectors; " + (isProperty ? "a property" : "a material's share of the mix")
+                        + " needs a scalar volume, one value per voxel.");
+                    return ErrorCode::BAD_GEO;
+                }
+                FieldPart part;
+                part.role = entry.role;
+                part.prims.push_back(*it);
+                part.volumeName = volumeName;
+                if (!idOf(*it, what, part.fileId)) {
+                    return ErrorCode::BAD_GEO;
+                }
+                if (isProperty) {
+                    part.propertyName = trimmed(entry.propertyName);
+                    if (part.propertyName.empty()) {
+                        part.propertyName = stringOf(propertyName_h, *it);
+                    }
+                    if (part.propertyName.empty()) {
+                        part.propertyName = volumeName;
+                    }
+                    part.propertyNamespace = trimmed(entry.propertyNamespace);
+                    if (part.propertyNamespace.empty()) {
+                        part.propertyNamespace = stringOf(propertyNamespace_h, *it);
+                    }
+                    part.propertyRequired = entry.propertyRequired;
+                    // An optional prefix before a colon, e.g. p3d:conductivity
+                    const size_t colon = part.propertyName.find(':');
+                    if (colon != std::string::npos) {
+                        part.propertyPrefix = part.propertyName.substr(0, colon);
+                        part.propertyName = part.propertyName.substr(colon + 1);
+                        std::string lower = part.propertyPrefix;
+                        std::transform(lower.begin(), lower.end(), lower.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (!isXmlName(part.propertyPrefix) || part.propertyPrefix.find('.') != std::string::npos) {
+                            this->saveError("The prefix '" + part.propertyPrefix + "' (for " + what + ") can't be "
+                                "used: a prefix is made of letters, digits, _ and -, and doesn't start with a digit "
+                                "or -. Change Property Name, or leave out the prefix and its colon to have one "
+                                "chosen for you.");
+                            return ErrorCode::BAD_GEO;
+                        }
+                        if (part.propertyPrefix == "m" || part.propertyPrefix == "p" || part.propertyPrefix == "v"
+                            || part.propertyPrefix == "i" || lower.compare(0, 3, "xml") == 0) {
+                            this->saveError("The prefix '" + part.propertyPrefix + "' (for " + what + ") is already "
+                                "used in 3mf files for something else (m, p, v and i stand for the Materials, "
+                                "Production, Volumetric and Implicit extensions, and names starting with xml are "
+                                "reserved). Choose another, e.g. your initials or your company's.");
+                            return ErrorCode::BAD_GEO;
+                        }
+                    }
+                    if (!isXmlName(part.propertyName)) {
+                        this->saveError("The property name '" + part.propertyName + "' (for " + what + ") can't be "
+                            "used: a property name is made of letters, digits, _, - and ., and doesn't start with a "
+                            "digit, -, or . (an XML name), with an optional prefix before a colon (p3d:conductivity). "
+                            "Set Property Name, or rename the volume.");
+                        return ErrorCode::BAD_GEO;
+                    }
+                    if (part.propertyNamespace.empty()) {
+                        this->saveError("The property '" + part.propertyName + "' (" + what + ") has no namespace. "
+                            "3mf property names must belong to a namespace (a URI, e.g. "
+                            "http://www.example.com/3mf/properties/2026/12) that says what they mean: set its "
+                            "entry's Namespace, or give the volume a property_namespace attribute.");
+                        return ErrorCode::BAD_GEO;
+                    }
+                } else {
+                    part.baseName = trimmed(entry.baseName);
+                    part.displayColor = entry.displayColor;
+                    if (part.baseName.empty()) {
+                        part.baseName = stringOf(baseMaterial_h, *it);
+                        if (part.baseName.empty()) {
+                            part.baseName = volumeName.empty() ? std::string("material") : volumeName;
+                        } else if (baseDisplayColor_h.isValid()) {
+                            part.displayColor = baseDisplayColor_h.get(*it);
+                        }
+                    }
+                }
+                this->fieldParts.push_back(part);
+                matched = true;
+                break;
+            }
+
             // Color
             if (tupleSize == 3 && namePatternMatch(entry.pattern, volumeName)) {
-                ColorPart part;
+                FieldPart part;
+                part.role = VolumeRole::COLOR;
                 part.prims.push_back(*it);
                 part.volumeName = volumeName;
                 if (!idOf(*it, "the color volume '" + volumeName + "'", part.fileId)) {
                     return ErrorCode::BAD_GEO;
                 }
-                this->colorParts.push_back(part);
+                this->fieldParts.push_back(part);
                 matched = true;
                 break;
             }
@@ -2520,9 +2837,8 @@ SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& leve
             }
         }
         if (!matched) {
-            const std::string shown = volumeName.empty() ? std::string("(unnamed)") : volumeName;
-            if (std::find(ignored.begin(), ignored.end(), shown) == ignored.end()) {
-                ignored.push_back(shown);
+            if (std::find(ignored.begin(), ignored.end(), shownName) == ignored.end()) {
+                ignored.push_back(shownName);
             }
         }
     }
@@ -2537,27 +2853,85 @@ SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& leve
                 return ErrorCode::BAD_GEO;
             }
         }
-        ColorPart part;
+        FieldPart part;
+        part.role = VolumeRole::COLOR;
         part.prims.assign(offs.begin(), offs.end());
         part.volumeName = key.first;
         part.fileId = key.second;
-        this->colorParts.push_back(part);
+        this->fieldParts.push_back(part);
     }
 
-    // One color per object: 3mf volume data holds a single color
+    // For each object id: one color (3mf volume data holds a single color), each base material once, and each
+    // property (namespace and name) once
     {
-        std::map<int, std::string> seen;
-        for (const ColorPart &part : this->colorParts) {
-            auto found = seen.find(part.fileId);
+        auto forWhat = [](int id) {
+            return (id == 0) ? std::string("every object (object id 0)") : "object " + std::to_string(id);
+        };
+        std::map<std::pair<int, std::string>, std::string> seen; // (id, role and key) -> volume name
+        for (const FieldPart &part : this->fieldParts) {
+            std::string key;
+            std::string problem;
+            if (part.role == VolumeRole::COLOR) {
+                key = "color";
+                problem = "both color " + forWhat(part.fileId) + ", but an object can have only one volumetric "
+                    "color.";
+            } else if (part.role == VolumeRole::MATERIAL) {
+                key = "material:" + part.baseName;
+                problem = "are both the material '" + part.baseName + "' for " + forWhat(part.fileId) + ". Each "
+                    "material can appear once in an object's mix; combine the volumes, or give them different Base "
+                    "Names.";
+            } else {
+                key = "property:" + part.propertyNamespace + " " + part.propertyName;
+                problem = "are both the property '" + part.propertyName + "' (namespace " + part.propertyNamespace
+                    + ") for " + forWhat(part.fileId) + ", but an object can have each property only once.";
+            }
+            const auto id = std::make_pair(part.fileId, key);
+            auto found = seen.find(id);
             if (found != seen.end()) {
-                this->saveError("The color volumes '" + found->second + "' and '" + part.volumeName + "' both color "
-                    + (part.fileId == 0 ? std::string("every object (object id 0)")
-                                        : "object " + std::to_string(part.fileId))
-                    + ", but an object can have only one volumetric color.");
+                this->saveError("The volumes '" + found->second + "' and '" + part.volumeName + "' " + problem);
                 return ErrorCode::BAD_GEO;
             }
-            seen[part.fileId] = part.volumeName;
+            seen[id] = part.volumeName;
         }
+    }
+
+    // A prefix for each property namespace, declared on <model>: the one given in Property Name (p3d:conductivity)
+    // first, and for namespaces without one, pr1, pr2 and so on. One prefix can't stand for two namespaces; a namespace
+    // given two prefixes keeps the first, with a warning.
+    std::map<std::string, std::string> prefixOwners; // prefix -> namespace
+    for (const FieldPart &part : this->fieldParts) {
+        if (part.role != VolumeRole::PROPERTY || part.propertyPrefix.empty()) {
+            continue;
+        }
+        auto owner = prefixOwners.find(part.propertyPrefix);
+        if (owner != prefixOwners.end() && owner->second != part.propertyNamespace) {
+            this->saveError("The prefix '" + part.propertyPrefix + "' is given to two namespaces, "
+                + owner->second + " and " + part.propertyNamespace + ", but a prefix can stand for only one. Give "
+                "the properties of one of them another prefix.");
+            return ErrorCode::BAD_GEO;
+        }
+        auto existing = this->propertyPrefixes.find(part.propertyNamespace);
+        if (existing == this->propertyPrefixes.end()) {
+            this->propertyPrefixes[part.propertyNamespace] = part.propertyPrefix;
+            prefixOwners[part.propertyPrefix] = part.propertyNamespace;
+        } else if (existing->second != part.propertyPrefix) {
+            this->saveWarning("The namespace " + part.propertyNamespace + " is given the prefixes '" + existing->second
+                + "' and '" + part.propertyPrefix + "'. A file declares one prefix per namespace, so all its "
+                "properties are written with '" + existing->second + "'. (The prefix is only an abbreviation: the "
+                "namespace is what says which property it is.)");
+        }
+    }
+    int nextPrefix = 1;
+    for (const FieldPart &part : this->fieldParts) {
+        if (part.role != VolumeRole::PROPERTY || this->propertyPrefixes.count(part.propertyNamespace) != 0) {
+            continue;
+        }
+        std::string prefix;
+        do {
+            prefix = "pr" + std::to_string(nextPrefix++);
+        } while (prefixOwners.count(prefix) != 0);
+        this->propertyPrefixes[part.propertyNamespace] = prefix;
+        prefixOwners[prefix] = part.propertyNamespace;
     }
 
     if (meshNameIgnored) {
@@ -2572,7 +2946,7 @@ SOP_Save3mf::gatherVolumes(const GU_Detail* gdp, std::vector<LevelSetPart>& leve
             "written: " + list + ".");
     }
     LOG_DEBUG(this->debug, "Found " << volumePrims.size() << " volume(s): " << levelsets.size() << " level set(s), "
-        << this->colorParts.size() << " color(s)");
+        << this->fieldParts.size() << " color, property and material volume(s)");
     return ErrorCode::SUCCESS;
 }
 
@@ -2598,7 +2972,8 @@ SOP_Save3mf::writeImageStack(int imageId, const std::string& name, const int cou
 //
 // Write the volume primitive of part as a level set object (3mf Volumetric Extension): an image stack of its
 // voxels, a function that reads it, a box mesh bounding it, and the object itself. objId is the object's id. If a
-// color volume colors this object (colorDataFor()), the level set refers to its volume data.
+// color, material or property volume applies to this object (volumeDataFor()), the level set refers to its volume
+// data.
 //
 // The voxels are those findVoxelGrid() picks. Each sheet of the stack is one PNG, one voxel thick, sheet 0 at the
 // bottom (lowest index in the volume's third axis). In each sheet, columns follow the volume's first axis and rows
@@ -2768,7 +3143,7 @@ SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& 
     this->modelOutput.append("  </triangles>\n </mesh>\n</object>\n");
 
     // The level set object. Undefined values count as the highest stored value: outside.
-    const int volumeDataId = this->colorDataFor(objId);
+    const int volumeDataId = this->volumeDataFor(objId);
     this->modelOutput.append("<object id=\"" + std::to_string(objId) + "\"" + nameAttribute(part.name)
         + " type=\"model\" p:UUID=\"" + generatePseudoUUID() + "\">\n");
     this->modelOutput.append(" <v:levelset functionid=\"" + std::to_string(functionId) + "\" channel=\"red\""
@@ -2785,25 +3160,33 @@ SOP_Save3mf::writeLevelSet(const GU_Detail* gdp, const LevelSetPart& part, int& 
 
 
 //
-// Write the color volume(s) of part as volumetric color (3mf Volumetric Extension): an RGB image stack of its
-// voxels, a function that reads it, and a <v:volumedata> holding a <v:color> that uses it, whose id goes in
-// part.volumeDataId for the objects it colors to refer to.
+// Write the volume(s) of a field part as an image stack and a function that reads it (3mf Volumetric Extension),
+// and record in the part what refers to them: functionId, the transform from object coordinates to the stack, and
+// the voxel size as the feature size. The <v:volumedata> that uses them is written for each object, just before it
+// (volumeDataFor()).
 //
 // The voxels and the layout of the stack are as for level sets (writeLevelSet()); a color made of three volumes
-// needs them to have the same voxels. The 3mf Volumetric Extension takes volumetric color as linear sRGB, which is
-// what Houdini's Cd is, so the values are written as they are (Convert sRGB doesn't apply), clamped to 0 to 1.
-// The transform maps object coordinates to the stack, so it's right for objects whose coordinates are the input's
-// own: meshes not inside packed primitives, and level sets.
+// needs them to have the same voxels. The transform is right for objects whose coordinates are the input's own:
+// meshes not inside packed primitives, and level sets. The values:
+//   Color:     RGB, as they are, clamped to 0 to 1. The 3mf Volumetric Extension takes volumetric color as linear
+//              sRGB, which is what Houdini's Cd is, so Convert sRGB doesn't apply.
+//   Material:  gray, as they are, clamped to 0 to 1, the range of a mixing contribution.
+//   Property:  gray, from the volume's lowest value to its highest, which the function's valueoffset and valuescale
+//              turn back into the volume's own values (as for level sets), so any range of values can be stored.
 //
 SOP_Save3mf::ErrorCode
-SOP_Save3mf::writeColorVolume(const GU_Detail* gdp, ColorPart& part) {
-    const std::string what = "The color volume '" + (part.volumeName.empty() ? std::string("(unnamed)")
-        : part.volumeName) + "'";
+SOP_Save3mf::writeFieldVolume(const GU_Detail* gdp, FieldPart& part) {
+    const char* kind = (part.role == VolumeRole::COLOR) ? "color" : (part.role == VolumeRole::MATERIAL) ? "material"
+                                                                                                         : "property";
+    const std::string what = std::string("The ") + kind + " volume '" + (part.volumeName.empty()
+        ? std::string("(unnamed)") : part.volumeName) + "'";
     std::vector<const GA_Primitive*> prims;
     for (GA_Offset off : part.prims) {
         prims.push_back(gdp->getPrimitive(off));
     }
-    const GEO_PrimVDB* vectorVdb = (prims.size() == 1) ? dynamic_cast<const GEO_PrimVDB*>(prims[0]) : nullptr;
+    const bool isColor = (part.role == VolumeRole::COLOR);
+    const int channels = isColor ? 3 : 1;
+    const GEO_PrimVDB* vectorVdb = (isColor && prims.size() == 1) ? dynamic_cast<const GEO_PrimVDB*>(prims[0]) : nullptr;
 
     VoxelGrid grid;
     std::string problem = findVoxelGrid(prims[0], grid);
@@ -2826,17 +3209,50 @@ SOP_Save3mf::writeColorVolume(const GU_Detail* gdp, ColorPart& part) {
     }
     const int* lo = grid.lo;
     const int* count = grid.count;
-    auto colorAt = [&](int i, int j, int k) -> UT_Vector3D {
+    // The value(s) of voxel (i, j, k): the color's three channels, or one value in [0]
+    auto valuesAt = [&](int i, int j, int k) -> UT_Vector3D {
         if (vectorVdb) {
             return UT_Vector3D(vectorVdb->getValueAtIndexV3(i, j, k));
         }
-        return UT_Vector3D(voxelValue(prims[0], i, j, k), voxelValue(prims[1], i, j, k), voxelValue(prims[2], i, j, k));
+        if (isColor) {
+            return UT_Vector3D(voxelValue(prims[0], i, j, k), voxelValue(prims[1], i, j, k),
+                               voxelValue(prims[2], i, j, k));
+        }
+        return UT_Vector3D(voxelValue(prims[0], i, j, k), 0.0, 0.0);
     };
 
-    UT_AutoInterrupt progress(("Writing color " + part.volumeName).c_str());
+    UT_AutoInterrupt progress((std::string("Writing ") + kind + " " + part.volumeName).c_str());
+
+    // The range of values the samples run over: 0 to 1, or for a property, the volume's own
+    double vmin = 0.0;
+    double vmax = 1.0;
+    if (part.role == VolumeRole::PROPERTY) {
+        vmin = 1e300;
+        vmax = -1e300;
+        for (int k = 0; k < count[2]; ++k) {
+            if (progress.wasInterrupted()) {
+                this->saveError("The save was interrupted.");
+                return ErrorCode::BAD_GEO;
+            }
+            for (int j = 0; j < count[1]; ++j) {
+                for (int i = 0; i < count[0]; ++i) {
+                    const double v = valuesAt(lo[0] + i, lo[1] + j, lo[2] + k)[0];
+                    if (v == v) { // not NaN
+                        vmin = std::min(vmin, v);
+                        vmax = std::max(vmax, v);
+                    }
+                }
+            }
+        }
+        if (vmin > vmax) {
+            vmin = vmax = 0.0; // only NaN
+        }
+    }
+    // A property with one value everywhere stores 0 in every sample, and the value as the offset
+    const double span = (vmax > vmin) ? (vmax - vmin) : 1.0;
+
     const int imageId = this->resourceId++;
-    const int functionId = this->resourceId++;
-    part.volumeDataId = this->resourceId++;
+    part.functionId = this->resourceId++;
 
     const std::string folder = "3D/volumetric/" + safeFolderName(part.volumeName) + "_" + std::to_string(imageId) + "/";
     if (!createIntermediateDirectories(this->tmpDir + folder + "sheet.png")) {
@@ -2852,7 +3268,7 @@ SOP_Save3mf::writeColorVolume(const GU_Detail* gdp, ColorPart& part) {
     double lowest = 0.0;
     double highest = 1.0;
     std::vector<std::string> sheets;
-    std::vector<uint16_t> samples(static_cast<size_t>(count[0]) * count[1] * 3);
+    std::vector<uint16_t> samples(static_cast<size_t>(count[0]) * count[1] * channels);
     for (int k = 0; k < count[2]; ++k) {
         if (progress.wasInterrupted()) {
             this->saveError("The save was interrupted.");
@@ -2861,26 +3277,26 @@ SOP_Save3mf::writeColorVolume(const GU_Detail* gdp, ColorPart& part) {
         for (int row = 0; row < count[1]; ++row) {
             const int j = count[1] - 1 - row; // row 0 is the top of the image: the highest v
             for (int i = 0; i < count[0]; ++i) {
-                const UT_Vector3D cd = colorAt(lo[0] + i, lo[1] + j, lo[2] + k);
-                for (int c = 0; c < 3; ++c) {
-                    double v = cd[c];
+                const UT_Vector3D values = valuesAt(lo[0] + i, lo[1] + j, lo[2] + k);
+                for (int c = 0; c < channels; ++c) {
+                    double v = values[c];
                     if (!(v == v)) {
-                        v = 0.0; // NaN
+                        v = vmin; // NaN
                     }
-                    if (v < -tolerance || v > 1.0 + tolerance) {
+                    if (part.role != VolumeRole::PROPERTY && (v < -tolerance || v > 1.0 + tolerance)) {
                         clamped = true;
                         lowest = std::min(lowest, v);
                         highest = std::max(highest, v);
                     }
-                    v = std::min(1.0, std::max(0.0, v));
-                    samples[(static_cast<size_t>(row) * count[0] + i) * 3 + c]
-                        = static_cast<uint16_t>(std::floor(v * maxSample + 0.5));
+                    const double t = (std::min(vmax, std::max(vmin, v)) - vmin) / span;
+                    samples[(static_cast<size_t>(row) * count[0] + i) * channels + c]
+                        = static_cast<uint16_t>(std::floor(t * maxSample + 0.5));
                 }
             }
         }
         std::stringstream sheetName;
         sheetName << folder << "sheet" << std::setfill('0') << std::setw(digits) << k << ".png";
-        if (!writePNG(this->tmpDir + sheetName.str(), count[0], count[1], 3, this->volumeBitDepth, samples)) {
+        if (!writePNG(this->tmpDir + sheetName.str(), count[0], count[1], channels, this->volumeBitDepth, samples)) {
             this->saveError("Couldn't write the image " + this->tmpDir + sheetName.str() + " for " + what + ".");
             return ErrorCode::FILE_FAILURE;
         }
@@ -2889,24 +3305,23 @@ SOP_Save3mf::writeColorVolume(const GU_Detail* gdp, ColorPart& part) {
     }
     if (clamped) {
         this->saveWarning(what + " has values from " + numberString(lowest) + " to " + numberString(highest)
-            + ", which were clamped to 0 to 1: 3mf volumetric colors run from 0 to 1.");
+            + ", which were clamped to 0 to 1: " + (isColor ? "3mf volumetric colors run from 0 to 1."
+                : "a material's share of the mix runs from 0 (none) to 1."));
     }
 
     UT_Matrix4D objectToStack = stackToObject(grid);
     objectToStack.invert();
+    part.transform = transformString(objectToStack);
+    part.minFeatureSize = grid.voxelSize;
     this->writeImageStack(imageId, part.volumeName, count, sheets);
-    this->modelOutput.append("<v:functionfromimage3d id=\"" + std::to_string(functionId) + "\""
+    this->modelOutput.append("<v:functionfromimage3d id=\"" + std::to_string(part.functionId) + "\""
         + (part.volumeName.empty() ? std::string() : " displayname=\"" + xmlEscape(part.volumeName) + "\"")
-        + " image3did=\"" + std::to_string(imageId) + "\" filter=\"linear\" valueoffset=\"0\" valuescale=\"1\""
+        + " image3did=\"" + std::to_string(imageId) + "\" filter=\"linear\" valueoffset=\"" + numberString(vmin)
+        + "\" valuescale=\"" + numberString(vmax > vmin ? vmax - vmin : 1.0) + "\""
         + " tilestyleu=\"clamp\" tilestylev=\"clamp\" tilestylew=\"clamp\"/>\n");
-    this->modelOutput.append("<v:volumedata id=\"" + std::to_string(part.volumeDataId) + "\">\n");
-    this->modelOutput.append(" <v:color functionid=\"" + std::to_string(functionId) + "\" channel=\"color\""
-        + " transform=\"" + transformString(objectToStack) + "\" minfeaturesize=\"" + numberString(grid.voxelSize)
-        + "\"/>\n");
-    this->modelOutput.append("</v:volumedata>\n");
 
-    LOG_DEBUG(this->debug, "Wrote color volume '" << part.volumeName << "' as volume data " << part.volumeDataId
-        << ": " << count[0] << " x " << count[1] << " x " << count[2] << " voxels");
+    LOG_DEBUG(this->debug, "Wrote " << kind << " volume '" << part.volumeName << "' as function " << part.functionId
+        << ": " << count[0] << " x " << count[1] << " x " << count[2] << " voxels, values " << vmin << " to " << vmax);
     return ErrorCode::SUCCESS;
 }
 
@@ -3529,6 +3944,7 @@ SOP_Save3mf::defaultColor(const GU_Detail* gdp) {
     if (this->colorType == ColorTypes::NONE
         || this->defaultColorResource == -1) {
         LOG_DEBUG(this->debug, "Making a default color group");
+        this->defaultColorPos = this->modelOutput.size();
         {
             std::stringstream st;
             st << "<m:colorgroup id=\"" << this->resourceId << "\">\n";
@@ -3548,6 +3964,7 @@ SOP_Save3mf::defaultColor(const GU_Detail* gdp) {
             st << "</m:colorgroup>\n";
             this->modelOutput.append(st.str());
         }
+        this->defaultColorLength = this->modelOutput.size() - this->defaultColorPos;
     }
     return;
 }
@@ -3576,9 +3993,15 @@ SOP_Save3mf::writeHeader(bool material_ext, bool boolean_ext, bool production_ex
     if (volumetric_ext) {
         this->modelOutput.append(" xmlns:v=\"http://schemas.3mf.io/3dmanufacturing/volumetric/2022/01\"");
     }
+    // The namespaces of volumetric properties: a property's name MUST be prefixed with a namespace declared on
+    // <model> (3mf Volumetric Extension, 5.2.4)
+    for (const auto &entry : this->propertyPrefixes) {
+        this->modelOutput.append(" xmlns:" + entry.second + "=\"" + xmlEscape(entry.first) + "\"");
+    }
     if (volumetric_ext && volumetric_required) {
         // A file with level sets MUST mark the Volumetric Extension as required (3mf Volumetric Extension, 1):
-        // a consumer that doesn't understand it would otherwise leave those objects out.
+        // a consumer that doesn't understand it would otherwise leave those objects out. So does a file with a
+        // required property (buildModel()).
         this->modelOutput.append(" requiredextensions=\"v\"");
     }
     this->modelOutput.append(">\n");

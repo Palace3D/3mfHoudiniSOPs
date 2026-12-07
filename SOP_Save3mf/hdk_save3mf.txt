@@ -26,9 +26,10 @@ packed primitive places it with its own transform.
 Volumes in the input (VDBs or Houdini volumes) named in the
 __Volumes__ list are written with the 3mf Volumetric Extension:
 signed distance volumes as level sets (objects whose shape is the
-surface where the distance is zero, rather than a mesh), and color
-volumes as color that runs through the inside of meshes and level
-sets. See Level Sets and Volumetric Color, below.
+surface where the distance is zero, rather than a mesh), and color,
+property and material volumes as what fills the inside of meshes and
+level sets. See Level Sets, Volumetric Color, Properties and Material
+Mixtures, below.
 
 The input's polygons must be triangles, including inside packed primitives.
 Problems stop the save with an error on the node; warnings from the
@@ -157,7 +158,100 @@ color applies everywhere else.
 Volumetric color is optional for programs that read 3mf files, so a
 file whose only volumetric content is color doesn't mark the
 extension as required: programs that don't support it print the
-meshes with their surface colors.
+meshes with their surface colors. Turn on __Require Volumetric
+Extension__ to mark it required anyway.
+
+== Which Objects Volume Data Applies To ==
+
+Color, Property and Material volumes all fill objects the same way,
+by the __Object Attribute__ (by default `object_id`) on the volume:
+
+- An id of 1 or more applies to the object with that id: a mesh object
+  or a level set.
+- An id of 0, or no such attribute, applies to every object that
+  doesn't have its own: an object's own color replaces the id-0
+  color, its own materials replace all the id-0 materials, and its own
+  property replaces an id-0 property of the same name and namespace.
+
+Each object gets one `<v:volumedata>` combining its color, materials
+and properties; objects with the same combination share one.
+
+Volume data applies inside the object; outside, it's ignored. Where an
+object has surface colors or textures of its own, those take
+precedence in a thin layer at its surface (3mf Volumetric Extension).
+So a mesh with volume data and no surface color of its own (no `Cd`,
+no textures) is written with no surface color at all, rather than the
+white default other meshes get, so nothing covers its volume data at
+the surface.
+
+Volume data isn't written for objects inside packed primitives (the
+node warns): every placement of an instance shares one mesh.
+
+== Properties ==
+
+The 3mf Volumetric Extension can give the inside of an object any
+named physical property, such as electrical conductivity: one value
+at each point, from a scalar volume. Add an entry to the __Volumes__
+list with the Role __Property__ and the volume's name, and fill in:
+
+- __Property Name__: e.g. `conductivity`, or with a prefix of your
+  choosing, e.g. `p3d:conductivity`.
+- __Namespace__: a URI naming who defines the property. No 3mf
+  extension defines property names yet, so this is your own (or your
+  printer maker's), e.g. `http://www.example.com/3mf/properties/2026/12`.
+  The 3mf Volumetric Extension leaves everything about a property to
+  the owner of its namespace: what it means, its units (which should be
+  metric), and what happens where it conflicts with a color or a
+  material mix. Agree on these with whoever prints the file.
+- __Required__: on by default, as the extension says it MUST be for a
+  property the design depends on.
+
+The values are stored exactly as they are, whatever their range: the
+images run from the volume's lowest value to its highest, and the file
+says how to turn them back. Use 16-bit (__Bit Depth__). For a value
+that spans orders of magnitude, such as conductivity (insulators near
+10^-14 S/m, silver-filled plastics around 10^2 to 10^5), storing its
+logarithm keeps the small values from being lost; if you do, the
+namespace's definition must say so.
+
+A file with a required property marks the Volumetric Extension as
+required, so a program that doesn't know the extension refuses the
+file rather than printing it without the property. A program that
+knows the extension but not your property only has to warn.
+
+== Material Mixtures ==
+
+The 3mf Volumetric Extension can say what an object is made of,
+point by point, as a mix of printing materials (a `<v:composite>`).
+Each material is a scalar volume holding its share of the mix, from
+0 (none) to 1. Add an entry to the __Volumes__ list for each, with the
+Role __Material__, and fill in:
+
+- __Base Name__: the material's name, as the printer should know it,
+  e.g. `PA12` or `Silver-filled PA12`.
+- __Display Color__: the color software shows the material in. It
+  doesn't say what color the material prints.
+
+The shares needn't add up to 1: a program reading the file divides
+each by their total. But they mustn't all be 0 anywhere inside the
+object. The simplest way is to make one material and fill the rest,
+e.g. in a Volume Wrangle with volumes `silver` and `plastic`:
+`f@plastic = 1 - f@silver;`.
+
+The materials are written as a `<basematerials>` group (3mf Core
+Specification) with one `<base>` per material, in the order of the
+volumes, so the names are what the printer matches its materials by.
+
+A file whose only volume data is material mixtures doesn't mark the
+Volumetric Extension as required, so a program that doesn't support it
+prints the mesh alone, in its default material, without warning. If
+the part depends on its materials (a conductive trace, for instance),
+turn on __Require Volumetric Extension__ so such programs refuse the
+file instead.
+
+Which printers read material mixtures is still a short list. For a
+part with a sharp boundary between two materials, two objects (one per
+material) are understood far more widely.
 
 == Limitations ==
 
@@ -181,17 +275,18 @@ Each item below says what happens when the input is affected.
   transform that itself contains packed primitives can't be written;
   the save stops with an error. Unpack it first.
 
-- Volumes. Level sets and color are currently written; the
-  Volumetric Extension's material mixtures and other properties are
-  not yet. Volumes inside packed primitives stop the save with an
-  error; unpack them first. A volume whose voxels aren't evenly
+- Volumes. Level sets, color, properties and material mixtures made
+  of image stacks are written; implicit functions (3mf Implicit
+  Extension) are not yet. A property is currently one value per point
+  (a scalar volume), not a vector. Volumes inside packed primitives
+  stop the save with an error; unpack them first. A volume whose voxels aren't evenly
   spaced (a frustum-shaped volume, for example) can't be described in
   a 3mf file, and stops the save with an error; resample it first.
 
-- Volumetric color on instances. Volumetric color isn't written for
-  objects inside packed primitives, since every placement of an
-  instance shares one mesh; the node shows a warning. Unpack them to
-  color them.
+- Volume data on instances. Color, properties and material mixtures
+  aren't written for objects inside packed primitives, since every
+  placement of an instance shares one mesh; the node shows a warning.
+  Unpack them first.
 
 @parameters
 
@@ -454,6 +549,10 @@ Volumes:
     name VDB from Polygons gives a signed distance field. For color,
     add an entry `Cd` as Color.
 
+    The fields below Role depend on it: Property shows Property Name,
+    Namespace and Required; Material shows Base Name and Display
+    Color.
+
     Volume Name:
         #id: volumeName#
         The volumes this entry writes, matched against each volume
@@ -464,7 +563,8 @@ Volumes:
 
         For Color, this is the name of a vector volume, or the name
         that three volumes share before their `.x`, `.y` and `.z` (or
-        `.r`, `.g` and `.b`).
+        `.r`, `.g` and `.b`). For Property and Material, scalar
+        volumes.
 
     Role:
         #id: volumeRole#
@@ -478,12 +578,92 @@ Volumes:
         * Color: linear `Cd`, written as color throughout the inside
           of the object with the same `object_id`, or of every object
           for id 0. See Volumetric Color, above.
+        * Property: a scalar volume of a named property, such as
+          conductivity, throughout the inside of those objects. See
+          Properties, above.
+        * Material: a scalar volume of one printing material's share
+          of the mix (0 to 1) throughout the inside of those objects.
+          See Material Mixtures, above.
+
+    Property Name:
+        #id: propertyName#
+        For Property: the property's name, e.g. `conductivity`.
+        Letters, digits, `_`, `-` and `.`, not starting with a digit.
+        Empty: the volume's `property_name` attribute
+        ([Node:sop/hdk_read3mf] sets it), or else the volume's own
+        name.
+
+        It can start with a prefix and a colon, e.g. `p3d:conductivity`,
+        to choose the abbreviation the file uses for the Namespace, so
+        the file reads `p3d:conductivity` instead of `pr1:conductivity`.
+        The prefix is only an abbreviation: programs go by the
+        Namespace. `m`, `p`, `v`, `i` and prefixes starting with `xml`
+        are already taken, one prefix can't stand for two namespaces,
+        and a namespace given two prefixes uses the first, with a
+        warning. Without a prefix, one is chosen (`pr1`, `pr2`, and so
+        on).
+
+    Namespace:
+        #id: propertyNamespace#
+        For Property: the URI of the namespace that defines the
+        property, e.g. `http://www.example.com/3mf/properties/2026/12`.
+        Use your own, or the one your printer maker uses, and agree
+        with whoever prints the file what the property means and its
+        units. Empty: the volume's `property_namespace` attribute
+        ([Node:sop/hdk_read3mf] sets it); without either, the save
+        stops with an error.
+
+    Required:
+        #id: propertyRequired#
+        For Property: mark the property as required, meaning the
+        design depends on it and a program that can't honor it must
+        warn. On by default, as the 3mf Volumetric Extension says it
+        MUST be for such a property. A file with a required property
+        also marks the Volumetric Extension as required.
+
+    Base Name:
+        #id: materialName#
+        For Material: the printing material's name, as the printer
+        should know it, e.g. `Silver-filled PA12`. Empty: the volume's
+        `base_material` and `base_displaycolor` attributes
+        ([Node:sop/hdk_read3mf] sets them), or else the volume's name
+        with the Display Color below.
+
+    Display Color:
+        #id: materialColor#
+        For Material: the color software shows the material in (its
+        `displaycolor`), encoded as sRGB with __Convert sRGB__, as
+        surface colors are. It doesn't say what color the material
+        prints.
+
+Require Volumetric Extension:
+    #id: requireVolumetric
+    Mark the 3mf Volumetric Extension as required whenever the file
+    has volume data: color, material mixtures or properties. A program
+    that doesn't understand the extension then refuses the file,
+    instead of printing the meshes without their volume data. Off by
+    default.
+
+    Turn it on when the part doesn't work, or isn't what you designed,
+    without its volume data. A conductive trace made as a material
+    mixture is the clear case: a program that skipped the mix would
+    print a plain plastic part that looks right and doesn't conduct,
+    with no warning. For volumetric color, off usually makes sense:
+    the part still prints, with its surface colors.
+
+    Some volume data marks the extension required whatever this says:
+    level sets always do (the extension says they must), and so does a
+    property with __Required__ on. That Required is something else as
+    well: it's written on the property itself, telling programs that
+    understand the extension the property must be honored.
 
 Bit Depth:
     #id: volumeBitDepth
-    Bits per sample in the PNG images that hold the level sets and
-    colors. For color, use 16-bit: colors are stored linear, so 8-bit
-    makes dark colors coarse.
+    Bits per sample in the PNG images that hold the level sets,
+    colors, properties and materials. For color, use 16-bit: colors
+    are stored linear, so 8-bit makes dark colors coarse. For
+    properties, 16-bit keeps each value to 1/65535 of the volume's
+    range.
 
     * 16-bit (the default): each stored distance is one of 65,536
       steps across the stored range, as the 3mf Volumetric Extension

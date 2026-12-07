@@ -865,8 +865,8 @@ largestResourceId(tinyxml2::XMLElement *root) {
 // object 1 in the root model file are different objects. The rest of Read3mf keeps one table of each kind of
 // resource, keyed by id, so before a referenced model file is read, give each of its resources a new id, starting
 // at nextId, that no other file uses, and change every reference to them inside that file to match: the "pid",
-// "texid", "objectid" and "matid" attributes, the Volumetric Extension's "functionid", "meshid", "image3did" and
-// "volumeid", and each entry of a "pids" list. idMap gets old id -> new id. Each
+// "texid", "objectid" and "matid" attributes, the Volumetric Extension's "functionid", "meshid", "image3did",
+// "volumeid" and "basematerialid", and each entry of a "pids" list. idMap gets old id -> new id. Each
 // object also gets a "read3mf_fileid" attribute holding the id it had in the file, so Read3mf can still report it.
 //
 // The Production Extension allows a component in a referenced model file to refer only to objects in that same
@@ -950,7 +950,8 @@ renumberResourceIds(tinyxml2::XMLElement *root, const std::string &part, int &ne
             std::string replacement;
             if (strcmp(local, "pid") == 0 || strcmp(local, "texid") == 0 || strcmp(local, "objectid") == 0
                 || strcmp(local, "matid") == 0 || strcmp(local, "functionid") == 0 || strcmp(local, "meshid") == 0
-                || strcmp(local, "image3did") == 0 || strcmp(local, "volumeid") == 0) {
+                || strcmp(local, "image3did") == 0 || strcmp(local, "volumeid") == 0
+                || strcmp(local, "basematerialid") == 0) {
                 if (newId(attr->Value(), replacement)) {
                     changes.emplace_back(attr->Name(), replacement);
                 }
@@ -1304,6 +1305,7 @@ SOP_Read3mf::clearData() {
     this->image3dDict.clear();
     this->functionDict.clear();
     this->volumeDataDict.clear();
+    this->baseMaterialDict.clear();
 
     this->scale_factor = 1.0f; // Read from 3mf file, so needs to be reset
     this->hasColor = false;
@@ -3452,6 +3454,8 @@ SOP_Read3mf::handleResources(XMLElement* element) {
             err = handleFunctionFromImage3D(descendant);
         } else if (strcmp(local, "volumedata") == 0) {
             err = handleVolumeData(descendant);
+        } else if (strcmp(local, "basematerials") == 0) {
+            handleBasematerialNames(descendant); // for volumetric composites, which refer to them
         } else if (strcmp(local, "implicitfunction") == 0 || strcmp(local, "function") == 0) {
             this->addReadWarning("This file has implicit functions (3mf Implicit Extension), which Read3mf does "
                 "not currently read. Level sets that use them are left out.");
@@ -5279,7 +5283,8 @@ SOP_Read3mf::handleObject(XMLElement* element) {
 
             LOG_DEBUG(false, "Added objGdp for object id " << id);
 
-            // Volumetric Extension: volume data (color) attached to the mesh, read once the mesh is built
+            // Volumetric Extension: volume data (color, materials, properties) attached to the mesh, read once the
+            // mesh is built
             int meshVolumeDataId = 0;
             for (const tinyxml2::XMLAttribute *attr = descendant->FirstAttribute(); attr; attr = attr->Next()) {
                 if (strcmp(localName(attr->Name()), "volumeid") == 0) {
@@ -5307,8 +5312,8 @@ SOP_Read3mf::handleObject(XMLElement* element) {
 	    if (meshVolumeDataId > 0) {
 		UT_BoundingBox meshBox;
 		objGdp->getBBox(&meshBox);
-		if (meshBox.isValid() && addColorVolumes(id, meshVolumeDataId, meshBox) != ErrorCode::SUCCESS) {
-		    return ErrorCode::BAD_3MF; // addColorVolumes() has put an error on the node
+		if (meshBox.isValid() && addVolumeData(id, meshVolumeDataId, meshBox) != ErrorCode::SUCCESS) {
+		    return ErrorCode::BAD_3MF; // addVolumeData() has put an error on the node
 		}
 	    }
 
@@ -6579,12 +6584,20 @@ struct VolumeGridSpec {
     UT_Vector3D     origin;     // the outer corner
 
     VolumeGridSpec(const UT_BoundingBox& box, double voxel) {
+        const double voxels[3] = {voxel, voxel, voxel};
+        init(box, voxels);
+    }
+    // With a voxel size of its own on each axis
+    VolumeGridSpec(const UT_BoundingBox& box, const double voxels[3]) {
+        init(box, voxels);
+    }
+    void init(const UT_BoundingBox& box, const double voxels[3]) {
         const UT_Vector3D bmin(box.xmin(), box.ymin(), box.zmin());
         const UT_Vector3D bmax(box.xmax(), box.ymax(), box.zmax());
         for (int a = 0; a < 3; ++a) {
             const double extent = bmax[a] - bmin[a];
-            const int inside = std::max(1, static_cast<int>(std::ceil(extent / voxel - 1e-3)));
-            size[a] = (extent > 0.0) ? extent / inside : voxel;
+            const int inside = std::max(1, static_cast<int>(std::ceil(extent / voxels[a] - 1e-3)));
+            size[a] = (extent > 0.0) ? extent / inside : voxels[a];
             n[a] = inside + 2;
             origin[a] = bmin[a] - size[a];
         }
@@ -6702,8 +6715,98 @@ SOP_Read3mf::loadImageChannels(const Image3DData& image, const std::vector<int>&
 
 
 //
-// 3mf Volumetric Extension: read a <volumedata> into volumeDataDict. Only its <color> is read; material mixing
-// (<composite>) and properties are warned about.
+// The namespace URI that prefix is declared for, on element or the nearest element around it that declares it
+// (xmlns:prefix="..."). Empty if none does.
+//
+static std::string
+namespaceFor(const XMLElement* element, const std::string& prefix) {
+    const std::string attribute = "xmlns:" + prefix;
+    for (const XMLNode* node = element; node != nullptr; node = node->Parent()) {
+        const XMLElement* e = node->ToElement();
+        if (e == nullptr) {
+            continue;
+        }
+        if (const char* uri = e->Attribute(attribute.c_str())) {
+            return uri;
+        }
+    }
+    return std::string();
+}
+
+
+//
+// A name for a Houdini volume made from text from a file: letters, digits and '_', not starting with a digit, so
+// VEX can bind it (@conductivity). Anything else becomes '_'; empty text becomes fallback.
+//
+static std::string
+volumeNameFrom(const std::string& text, const std::string& fallback) {
+    std::string out;
+    for (unsigned char c : text) {
+        out += (std::isalnum(c) || c == '_') ? static_cast<char>(c) : '_';
+    }
+    if (out.empty()) {
+        return fallback;
+    }
+    if (std::isdigit(static_cast<unsigned char>(out[0]))) {
+        out = "_" + out;
+    }
+    return out;
+}
+
+
+//
+// 3mf Volumetric Extension: read the functionid, channel and transform of an element of a <volumedata> (a <color>,
+// <property> or <materialmapping>) into field. what names the element for messages.
+//
+SOP_Read3mf::ErrorCode
+SOP_Read3mf::readFieldRef(XMLElement* element, const std::string& what, VolumeFieldRef& field) {
+    if (element->QueryIntAttribute("functionid", &field.functionId) != XML_SUCCESS) {
+        this->readError(what + " has no functionid.");
+        return ErrorCode::BAD_3MF;
+    }
+    const char* channelC = element->Attribute("channel");
+    field.channel = channelC ? localName(channelC) : "";
+    field.transform.identity();
+    if (const char* transformC = element->Attribute("transform")) {
+        if (!parseTransformString(transformC, field.transform)) {
+            this->readError(what + " has a transform that isn't 12 numbers.");
+            return ErrorCode::BAD_3MF;
+        }
+    }
+    return ErrorCode::SUCCESS;
+}
+
+
+//
+// Read the names and display colors of a <basematerials> into baseMaterialDict, for volumetric composites. (The
+// surface pass reads base materials into basematDict, but only when colors are read.)
+//
+void
+SOP_Read3mf::handleBasematerialNames(XMLElement* element) {
+    int id = 0;
+    if (element->QueryIntAttribute("id", &id) != XML_SUCCESS) {
+        return; // the surface pass reports it
+    }
+    std::vector<BaseMaterialInfo> bases;
+    for (XMLElement* base = element->FirstChildElement(); base; base = base->NextSiblingElement()) {
+        if (strcmp(localName(base->Name()), "base") != 0) {
+            continue;
+        }
+        BaseMaterialInfo info;
+        const char* nameC = base->Attribute("name");
+        info.name = nameC ? nameC : "";
+        const char* colorC = base->Attribute("displaycolor");
+        info.displayColor = colorC ? this->convertHexStringToPixelColor(colorC) : DEFAULT_COLOR;
+        bases.push_back(info);
+    }
+    this->baseMaterialDict[id] = bases;
+}
+
+
+//
+// 3mf Volumetric Extension: read a <volumedata> into volumeDataDict: its <color>, its <composite> (the
+// <basematerials> it mixes and one mapping per base) and its <property> elements, each property's name resolved to
+// its namespace. The values are sampled for each object that uses the volume data (addVolumeData()).
 //
 SOP_Read3mf::ErrorCode
 SOP_Read3mf::handleVolumeData(XMLElement* element) {
@@ -6712,32 +6815,55 @@ SOP_Read3mf::handleVolumeData(XMLElement* element) {
         this->readError("A volumedata (3mf Volumetric Extension) has no id, or one that isn't a number.");
         return ErrorCode::BAD_3MF;
     }
+    const std::string what = "Volumedata " + std::to_string(id);
     VolumeDataInfo info;
     for (XMLElement* child = element->FirstChildElement(); child; child = child->NextSiblingElement()) {
         const char* local = localName(child->Name());
         if (strcmp(local, "color") == 0) {
-            if (child->QueryIntAttribute("functionid", &info.colorFunctionId) != XML_SUCCESS) {
-                this->readError("The color of volumedata " + std::to_string(id) + " has no functionid.");
+            if (this->readFieldRef(child, "The color of " + what, info.color) != ErrorCode::SUCCESS) {
                 return ErrorCode::BAD_3MF;
-            }
-            const char* channelC = child->Attribute("channel");
-            info.colorChannel = channelC ? localName(channelC) : "";
-            info.colorTransform.identity();
-            if (const char* transformC = child->Attribute("transform")) {
-                if (!parseTransformString(transformC, info.colorTransform)) {
-                    this->readError("The color of volumedata " + std::to_string(id) + " has a transform that isn't "
-                        "12 numbers.");
-                    return ErrorCode::BAD_3MF;
-                }
             }
             info.hasColor = true;
         } else if (strcmp(local, "composite") == 0) {
-            this->addReadWarning("This file has volumetric material mixtures (3mf Volumetric Extension "
-                "<composite>), which Read3mf does not currently read. The shapes they apply to are read without "
-                "them.");
+            if (child->QueryIntAttribute("basematerialid", &info.compositeBaseId) != XML_SUCCESS) {
+                this->readError("The composite of " + what + " has no basematerialid.");
+                return ErrorCode::BAD_3MF;
+            }
+            for (XMLElement* mapping = child->FirstChildElement(); mapping; mapping = mapping->NextSiblingElement()) {
+                if (strcmp(localName(mapping->Name()), "materialmapping") != 0) {
+                    continue;
+                }
+                VolumeFieldRef field;
+                if (this->readFieldRef(mapping, "A material mapping of " + what, field) != ErrorCode::SUCCESS) {
+                    return ErrorCode::BAD_3MF;
+                }
+                info.materialMappings.push_back(field);
+            }
         } else if (strcmp(local, "property") == 0) {
-            this->addReadWarning("This file has volumetric properties (3mf Volumetric Extension <property>), which "
-                "Read3mf does not currently read. The shapes they apply to are read without them.");
+            VolumePropertyInfo property;
+            const char* nameC = child->Attribute("name");
+            property.qualifiedName = nameC ? nameC : "";
+            const size_t colon = property.qualifiedName.find(':');
+            property.name = (colon == std::string::npos) ? property.qualifiedName
+                                                         : property.qualifiedName.substr(colon + 1);
+            if (colon != std::string::npos) {
+                property.namespaceURI = namespaceFor(child, property.qualifiedName.substr(0, colon));
+            }
+            property.required = child->BoolAttribute("required", false);
+            if (this->readFieldRef(child, "The property '" + property.qualifiedName + "' of " + what, property.field)
+                != ErrorCode::SUCCESS) {
+                return ErrorCode::BAD_3MF;
+            }
+            if (property.name.empty()) {
+                this->addReadWarning("A property of " + what + " has no name, so it's left out.");
+                continue;
+            }
+            if (property.namespaceURI.empty()) {
+                this->addReadWarning("The property '" + property.qualifiedName + "' of " + what + " isn't in a "
+                    "declared namespace, as a 3mf property name must be. It's read anyway, with an empty "
+                    "property_namespace attribute.");
+            }
+            info.properties.push_back(property);
         }
     }
     this->volumeDataDict[id] = info;
@@ -6746,35 +6872,46 @@ SOP_Read3mf::handleVolumeData(XMLElement* element) {
 
 
 //
-// 3mf Volumetric Extension: add the color of volume data volumeDataId to object objID, as three Houdini volumes
-// named Cd.x, Cd.y and Cd.z covering box (the object's bounding box) plus one voxel all round, with voxels as small
-// as the color's image stack's smallest voxel. Values are linear, as Houdini's Cd is: the extension takes volumetric
-// color as linear sRGB. They're clamped to 0 to 1, as it says. The volumes are invisible in the viewport, so they
-// don't hide the object; they hold the color for Save3mf (a Color entry named Cd) or for VEX.
+// 3mf Volumetric Extension: sample a function, over box (an object's bounding box) plus one voxel all round, into
+// Houdini volumes named names in object objID's detail: one name for a scalar channel (red, green, blue or alpha),
+// three for a vector channel (color), one volume per component. The voxels are as small as the image stack's smallest
+// voxel, or larger if that would be more than Maximum Voxels (with a warning: volume data usually changes slowly, so
+// larger voxels lose little). With clamp01, values are clamped to 0 to 1. The volumes are invisible in the viewport,
+// so they don't hide the object, and their border streaks (repeats the outermost voxels).
+//
+// made gets the volumes. A function that isn't an image stack (an implicit function) or a channel that doesn't fit
+// gives a warning and no volumes, and the read goes on.
 //
 SOP_Read3mf::ErrorCode
-SOP_Read3mf::addColorVolumes(const int objID, const int volumeDataId, const UT_BoundingBox& box) {
-    const std::string what = "The volumetric color of object " + std::to_string(objID);
-    auto itv = this->volumeDataDict.find(volumeDataId);
-    if (itv == this->volumeDataDict.end()) {
-        this->readError("Object " + std::to_string(objID) + " uses volumedata " + std::to_string(volumeDataId)
-            + ", which isn't defined before it.");
-        return ErrorCode::BAD_3MF;
-    }
-    const VolumeDataInfo &info = itv->second;
-    if (!info.hasColor) {
-        return ErrorCode::SUCCESS; // only material mixtures or properties, already warned about
-    }
-    auto itf = this->functionDict.find(info.colorFunctionId);
+SOP_Read3mf::addFieldVolumes(const int objID, const VolumeFieldRef& field, const UT_BoundingBox& box,
+                             const std::vector<std::string>& names, bool clamp01, const std::string& what,
+                             std::vector<GEO_PrimVolume*>& made) {
+    made.clear();
+    auto itf = this->functionDict.find(field.functionId);
     if (itf == this->functionDict.end()) {
-        this->addReadWarning(what + " uses function " + std::to_string(info.colorFunctionId) + ", which isn't a "
-            "functionfromimage3d (perhaps an implicit function). Read3mf doesn't currently read those, so the color "
-            "is left out.");
+        this->addReadWarning(what + " uses function " + std::to_string(field.functionId) + ", which isn't a "
+            "functionfromimage3d (perhaps an implicit function). Read3mf doesn't currently read those, so it is left "
+            "out.");
         return ErrorCode::SUCCESS;
     }
-    if (info.colorChannel != "color") {
-        this->addReadWarning(what + " uses the channel '" + info.colorChannel + "', but a color needs the vector "
-            "channel 'color'. The color is left out.");
+    std::vector<int> channels;
+    if (names.size() == 3) {
+        if (field.channel == "color") {
+            channels = {0, 1, 2};
+        }
+    } else if (field.channel == "red") {
+        channels = {0};
+    } else if (field.channel == "green") {
+        channels = {1};
+    } else if (field.channel == "blue") {
+        channels = {2};
+    } else if (field.channel == "alpha") {
+        channels = {3};
+    }
+    if (channels.empty()) {
+        this->addReadWarning(what + " uses the channel '" + field.channel + "', but needs " + (names.size() == 3
+            ? std::string("the vector channel 'color'") : std::string("a scalar channel: red, green, blue or alpha"))
+            + ". It is left out.");
         return ErrorCode::SUCCESS;
     }
     const FunctionFromImageData &func = itf->second;
@@ -6784,7 +6921,7 @@ SOP_Read3mf::addColorVolumes(const int objID, const int volumeDataId, const UT_B
     sampler.count[0] = image.columns;
     sampler.count[1] = image.rows;
     sampler.count[2] = image.sheets;
-    sampler.toUVW = UT_Matrix4D(info.colorTransform);
+    sampler.toUVW = UT_Matrix4D(field.transform);
     sampler.nearest = func.nearest;
     for (int a = 0; a < 3; ++a) {
         sampler.tile[a] = func.tile[a];
@@ -6796,10 +6933,45 @@ SOP_Read3mf::addColorVolumes(const int objID, const int volumeDataId, const UT_B
         this->readError(what + " has a transform that flattens it.");
         return ErrorCode::BAD_3MF;
     }
-    // Color changes slowly enough that larger voxels lose little, so a color too big for Maximum Voxels is read
-    // with voxels just large enough to fit, rather than stopping the read.
+    // Put the voxels on the file's own where possible: when the image stack isn't rotated relative to the object,
+    // widen the box to the stack's voxel boundaries and use the stack's voxel size on each axis, so the voxel
+    // centers fall on the file's and a file from Save3mf comes back unchanged, as level sets do. (Otherwise the box
+    // is filled with the smallest voxel, and the values are interpolated.)
+    UT_BoundingBox gridBox = box;
+    double axisVoxels[3] = {voxel, voxel, voxel};
+    {
+        const UT_Matrix4D &m = sampler.toUVW; // row vectors: uvw[a] = sum over r of p[r] * m(r, a), plus m(3, a)
+        bool aligned = true;
+        for (int r = 0; r < 3; ++r) {
+            for (int a = 0; a < 3; ++a) {
+                if (r != a && std::abs(m(r, a)) > 1e-9 * (std::abs(m(r, r)) + std::abs(m(a, a)))) {
+                    aligned = false;
+                }
+            }
+        }
+        for (int a = 0; a < 3 && aligned; ++a) {
+            aligned = std::abs(m(a, a)) > 0.0;
+        }
+        if (aligned) {
+            const double bmin[3] = {box.xmin(), box.ymin(), box.zmin()};
+            const double bmax[3] = {box.xmax(), box.ymax(), box.zmax()};
+            double lo[3];
+            double hi[3];
+            for (int a = 0; a < 3; ++a) {
+                const double step = 1.0 / (sampler.count[a] * std::abs(m(a, a)));  // voxel size along this axis
+                const double zero = -m(3, a) / m(a, a);                             // where uvw is 0: a voxel boundary
+                lo[a] = zero + std::floor((bmin[a] - zero) / step + 1e-4) * step;
+                hi[a] = zero + std::ceil((bmax[a] - zero) / step - 1e-4) * step;
+                if (hi[a] <= lo[a]) {
+                    hi[a] = lo[a] + step;
+                }
+                axisVoxels[a] = step;
+            }
+            gridBox.setBounds(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+        }
+    }
     const double limit = this->maxVoxels * 1e6;
-    VolumeGridSpec spec(box, voxel);
+    VolumeGridSpec spec(gridBox, axisVoxels);
     if (spec.total() > limit) {
         const VolumeGridSpec full = spec;
         double coarser = voxel * std::cbrt(spec.total() / limit);
@@ -6816,18 +6988,18 @@ SOP_Read3mf::addColorVolumes(const int objID, const int volumeDataId, const UT_B
     }
 
     std::vector<std::vector<float>> stacks;
-    ErrorCode err = this->loadImageChannels(image, {0, 1, 2}, stacks, what);
+    ErrorCode err = this->loadImageChannels(image, channels, stacks, what);
     if (err != ErrorCode::SUCCESS) {
         return err;
     }
     GU_Detail* objGdp = this->objectDict[objID]->objGdpHandle.gdpNC();
-    UT_AutoInterrupt progress("Reading volumetric color");
-    static const char* const names[3] = {"Cd.x", "Cd.y", "Cd.z"};
-    for (int c = 0; c < 3; ++c) {
+    UT_AutoInterrupt progress("Reading volume data");
+    for (size_t c = 0; c < channels.size(); ++c) {
         const std::vector<float> &stack = stacks[c];
         bool interrupted = false;
-        GEO_PrimVolume* volume = makeVolume(objGdp, spec, names[c], [&](const UT_Vector3D& p) {
-            return std::min(1.0, std::max(0.0, sampler.sample(stack, p)));
+        GEO_PrimVolume* volume = makeVolume(objGdp, spec, names[c].c_str(), [&](const UT_Vector3D& p) {
+            const double value = sampler.sample(stack, p);
+            return clamp01 ? std::min(1.0, std::max(0.0, value)) : value;
         }, progress, interrupted);
         if (!volume) {
             this->readError(interrupted ? std::string("The read was interrupted.")
@@ -6836,6 +7008,7 @@ SOP_Read3mf::addColorVolumes(const int objID, const int volumeDataId, const UT_B
         }
         volume->setBorder(GEO_VOLUMEBORDER_STREAK, 0.0);
         volume->setVisualization(GEO_VOLUMEVIS_INVISIBLE, 0.0, 1.0);
+        made.push_back(volume);
     }
     LOG_DEBUG(this->debug, what << ": " << spec.n[0] << " x " << spec.n[1] << " x " << spec.n[2] << " voxels");
     return ErrorCode::SUCCESS;
@@ -6843,9 +7016,114 @@ SOP_Read3mf::addColorVolumes(const int objID, const int volumeDataId, const UT_B
 
 
 //
+// 3mf Volumetric Extension: add the volume data volumeDataId of object objID to the object's detail, as Houdini
+// volumes covering box (the object's bounding box) plus one voxel all round (addFieldVolumes()):
+//   Color:      three volumes named Cd.x, Cd.y and Cd.z. Values are linear, as Houdini's Cd is: the extension takes
+//               volumetric color as linear sRGB. Clamped to 0 to 1, as it says.
+//   Property:   a volume named after the property's local name (a vector property: three, with .x, .y and .z),
+//               with the values as the file has them, and primitive attributes property_name (the name as the file
+//               has it, with its prefix, e.g. p3d:conductivity), property_namespace and property_required, so Save3mf
+//               can write it back with the same prefix.
+//   Composite:  one volume per base material: its share of the mix, clamped to 0 to 1 as the extension says, named
+//               after its function's displayname (Save3mf writes the volume's name there) or else the base material's
+//               name, with primitive attributes base_material and base_displaycolor.
+// They hold the values for Save3mf's Volumes list, or for VEX.
+//
+SOP_Read3mf::ErrorCode
+SOP_Read3mf::addVolumeData(const int objID, const int volumeDataId, const UT_BoundingBox& box) {
+    const std::string ofObject = " of object " + std::to_string(objID);
+    auto itv = this->volumeDataDict.find(volumeDataId);
+    if (itv == this->volumeDataDict.end()) {
+        this->readError("Object " + std::to_string(objID) + " uses volumedata " + std::to_string(volumeDataId)
+            + ", which isn't defined before it.");
+        return ErrorCode::BAD_3MF;
+    }
+    const VolumeDataInfo info = itv->second; // a copy: reading can't change it, but warnings may grow other tables
+    GU_Detail* objGdp = this->objectDict[objID]->objGdpHandle.gdpNC();
+    std::vector<GEO_PrimVolume*> made;
+    ErrorCode err = ErrorCode::SUCCESS;
+
+    if (info.hasColor) {
+        err = this->addFieldVolumes(objID, info.color, box, {"Cd.x", "Cd.y", "Cd.z"}, true,
+                                    "The volumetric color" + ofObject, made);
+        if (err != ErrorCode::SUCCESS) {
+            return err;
+        }
+    }
+
+    if (info.compositeBaseId >= 0) {
+        auto itb = this->baseMaterialDict.find(info.compositeBaseId);
+        if (itb == this->baseMaterialDict.end()) {
+            this->addReadWarning("The material mix" + ofObject + " uses basematerials "
+                + std::to_string(info.compositeBaseId) + ", which isn't defined before it, so it is left out.");
+        } else if (itb->second.size() != info.materialMappings.size()) {
+            this->addReadWarning("The material mix" + ofObject + " has " + std::to_string(info.materialMappings.size())
+                + " material mappings for the " + std::to_string(itb->second.size()) + " base materials of "
+                "basematerials " + std::to_string(info.compositeBaseId) + "; a composite needs one per base material, "
+                "so it is left out.");
+        } else {
+            const std::vector<BaseMaterialInfo> bases = itb->second;
+            GA_RWHandleS baseName_h(objGdp->addStringTuple(GA_ATTRIB_PRIMITIVE, "base_material", 1));
+            GA_Attribute* colorAttr = objGdp->addFloatTuple(GA_ATTRIB_PRIMITIVE, "base_displaycolor", 3);
+            if (colorAttr) {
+                colorAttr->setTypeInfo(GA_TYPE_COLOR);
+            }
+            GA_RWHandleV3 baseColor_h(colorAttr);
+            for (size_t m = 0; m < bases.size(); ++m) {
+                const VolumeFieldRef &field = info.materialMappings[m];
+                auto itf = this->functionDict.find(field.functionId);
+                const std::string displayName = (itf != this->functionDict.end()) ? itf->second.name : std::string();
+                const std::string name = volumeNameFrom(displayName.empty() ? bases[m].name : displayName,
+                                                        "material" + std::to_string(m + 1));
+                err = this->addFieldVolumes(objID, field, box, {name}, true, "The material '" + bases[m].name + "'"
+                                            + ofObject, made);
+                if (err != ErrorCode::SUCCESS) {
+                    return err;
+                }
+                for (GEO_PrimVolume* volume : made) {
+                    if (baseName_h.isValid()) {
+                        baseName_h.set(volume->getMapOffset(), bases[m].name);
+                    }
+                    if (baseColor_h.isValid()) {
+                        baseColor_h.set(volume->getMapOffset(), bases[m].displayColor.rgb);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!info.properties.empty()) {
+        GA_RWHandleS propertyName_h(objGdp->addStringTuple(GA_ATTRIB_PRIMITIVE, "property_name", 1));
+        GA_RWHandleS namespace_h(objGdp->addStringTuple(GA_ATTRIB_PRIMITIVE, "property_namespace", 1));
+        GA_RWHandleI required_h(objGdp->addIntTuple(GA_ATTRIB_PRIMITIVE, "property_required", 1));
+        for (const VolumePropertyInfo &property : info.properties) {
+            const std::string name = volumeNameFrom(property.name, "property");
+            std::vector<std::string> names = {name};
+            if (property.field.channel == "color") {
+                names = {name + ".x", name + ".y", name + ".z"};
+            }
+            err = this->addFieldVolumes(objID, property.field, box, names, false, "The property '"
+                                        + property.qualifiedName + "'" + ofObject, made);
+            if (err != ErrorCode::SUCCESS) {
+                return err;
+            }
+            for (GEO_PrimVolume* volume : made) {
+                if (propertyName_h.isValid() && namespace_h.isValid() && required_h.isValid()) {
+                    propertyName_h.set(volume->getMapOffset(), property.qualifiedName);
+                    namespace_h.set(volume->getMapOffset(), property.namespaceURI);
+                    required_h.set(volume->getMapOffset(), property.required ? 1 : 0);
+                }
+            }
+        }
+    }
+    return ErrorCode::SUCCESS;
+}
+
+
+//
 // 3mf Volumetric Extension: make the shape of object objID from its <levelset> element, as a Houdini volume named
 // "surface" (the name Save3mf's Volumes list writes level sets from by default), in the object's detail. If the
-// level set has volume data with a color, add it too (addColorVolumes()).
+// level set has volume data (color, materials, properties), add it too (addVolumeData()).
 //
 // The level set's shape is where its function is below zero, inside the mesh meshid. The function is sampled as
 // the extension describes (StackSampler) at the centers of a grid of voxels covering the mesh's bounding box plus
@@ -6994,10 +7272,10 @@ SOP_Read3mf::handleLevelSet(XMLElement* element, const int objID) {
     LOG_DEBUG(this->debug, what << ": " << spec.n[0] << " x " << spec.n[1] << " x " << spec.n[2] << " voxels of "
         << spec.size[0] << " x " << spec.size[1] << " x " << spec.size[2]);
 
-    // Volumetric color of the level set
+    // Volume data of the level set
     int volumeDataId = 0;
     if (element->QueryIntAttribute("volumeid", &volumeDataId) == XML_SUCCESS && volumeDataId > 0) {
-        err = this->addColorVolumes(objID, volumeDataId, bbox);
+        err = this->addVolumeData(objID, volumeDataId, bbox);
         if (err != ErrorCode::SUCCESS) {
             return err;
         }

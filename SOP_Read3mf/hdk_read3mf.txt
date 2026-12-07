@@ -22,7 +22,8 @@ WARNING:
     reproduce the original colors.
 
 Objects whose shape is a level set (3mf Volumetric Extension) come
-in as Houdini volumes; see Level Sets, below.
+in as Houdini volumes; see Level Sets, below. So do volumetric color,
+properties and material mixtures.
 
 The Limitations section, below, lists the parts of the 3mf
 specifications Read3mf doesn't yet support.
@@ -152,10 +153,14 @@ A mesh or level set object can have color throughout its inside
 named `Cd.x`, `Cd.y` and `Cd.z`, in the object's geometry next to its
 triangles or level set:
 
-- They cover the object's bounding box plus one voxel all round,
-  with voxels as small as the file's color images' smallest voxel
-  (or larger, if that would be more than __Maximum Voxels__),
-  and are placed with the object.
+- They cover the object's bounding box plus one voxel all round, on
+  the file's own voxels: where the images aren't rotated relative to
+  the object, the voxels are the file's, so a file from
+  [Node:sop/hdk_save3mf] comes back with its values unchanged.
+  (Rotated images are filled with voxels as small as their smallest,
+  and the values interpolated. Either way, if that would be more than
+  __Maximum Voxels__, the voxels are larger.) They're placed with the
+  object.
 - Their values are linear, as Houdini's `Cd` is (the extension stores
   volumetric color as linear sRGB, so Convert sRGB doesn't apply),
   from 0 to 1.
@@ -169,6 +174,32 @@ triangles or level set:
 
 The triangles' own colors, if the file has any, are read as usual:
 in 3mf they take precedence at the surface.
+
+== Volumetric Properties and Material Mixtures ==
+
+The 3mf Volumetric Extension can also fill an object with values of a
+named property (such as conductivity), and with a mix of printing
+materials. Read3mf brings both in as volumes in the object's geometry,
+covering it, placed and tagged as color volumes are (and subject to
+__Maximum Voxels__ in the same way):
+
+- A property comes in as a volume named after the property, without
+  its prefix (e.g. `conductivity`; characters VEX can't use in a name
+  become `_`), with the values as the file has them. Its primitive
+  attributes `property_name` (the name as the file has it, with its
+  prefix, e.g. `p3d:conductivity`), `property_namespace` (the URI that
+  defines it) and `property_required` say exactly which property it
+  is, so a Property entry in [Node:sop/hdk_save3mf]'s __Volumes__ list
+  with an empty Property Name and Namespace writes it back the same.
+- A material mixture comes in as one volume per material, holding its
+  share of the mix from 0 to 1, named as in the file that wrote it
+  (Save3mf records the volume's name), or else after the material.
+  Primitive attributes `base_material` and `base_displaycolor` give
+  the material's name and display color, so a Material entry with an
+  empty Base Name writes it back the same.
+
+Like color volumes, they're invisible in the viewport; use a Volume
+Visualization or Volume Slice SOP to see them.
 
 == Materials and Shaders ==
 
@@ -210,7 +241,8 @@ NOTE:
 
 Read3mf supports the 3mf Core Specification, most of the Materials
 Specification, models split across several model files (the
-Production Extension), and level sets (the Volumetric Extension). Each item below says what happens when a file
+Production Extension), and level sets, color, properties and material
+mixtures (the Volumetric Extension). Each item below says what happens when a file
 is affected.
 
 - Multiproperties: the `multiply` blend method. Multiproperties
@@ -250,17 +282,15 @@ is affected.
   puts a warning on the node when the file asks for the mesh. Where
   the mesh isn't a box, the shape can come out larger.
 
-- Volumetric data and implicit functions. Of the 3mf Volumetric
-  Extension, only level sets and color whose functions are stacks of
-  images are currently read. Volumetric material mixtures and
-  properties are skipped, with a warning on the node, and the shapes
-  they apply to come in without them. Level sets and colors made from
-  implicit functions (3mf Implicit Extension) are left out, with a
-  warning.
+- Implicit functions. Of the 3mf Volumetric Extension, level sets,
+  color, properties and material mixtures whose functions are stacks
+  of images are read. Those made from implicit functions (3mf Implicit
+  Extension) are left out, with a warning.
 
 - Volume size. A level set that would need more voxels than
-  __Maximum Voxels__ stops the import with an error; a color is read
-  with larger voxels instead, with a warning.
+  __Maximum Voxels__ stops the import with an error; a color,
+  property or material is read with larger voxels instead, with a
+  warning.
 
 - Other extensions. Read3mf currently understands only the
   Materials, Production and Volumetric extensions. If a file says it requires any
@@ -365,7 +395,8 @@ Convert sRGB:
 Maximum Voxels (Millions):
     #id: maxVoxels
     The most voxels, in millions, that Read3mf makes for one volume:
-    a level set, or each of the three volumes of a color. The default,
+    a level set, each of the three volumes of a color, or the volume
+    of a property or material. The default,
     134, is about 512 x 512 x 512. Takes effect the next time Read is
     pressed.
 
@@ -376,9 +407,9 @@ Maximum Voxels (Millions):
 
     * A level set that needs more stops the read with an error naming
       how many it needs, since larger voxels would change its shape.
-    * A color that needs more is read with voxels just large enough to
-      fit, with a warning giving the voxel size used. Color usually
-      changes slowly, so it loses little.
+    * A color, property or material that needs more is read with
+      voxels just large enough to fit, with a warning giving the voxel
+      size used. These usually change slowly, so they lose little.
 
 Debug:
     #id: debug

@@ -405,7 +405,7 @@ transform. A mirrored copy (negative scale) is written as an object
 of its own with the mirroring applied, since a mirrored instance would
 turn its mesh inside out, and the node shows a warning saying so.
 
-## Level Sets and Volumetric Color (Volumetric Extension)
+## Level Sets, Volumetric Color, Properties and Materials (Volumetric Extension)
 
 `Save3mf` can write volumes with the 3mf
 [Volumetric Extension](https://github.com/3MFConsortium/spec_volumetric).
@@ -420,6 +420,15 @@ list them in its **Volumes** list, each entry a name and a role:
   `Cd.z`) becomes color throughout the inside of the mesh or level set
   with the same `object_id`, or of every object for id 0. It's stored
   linear, as the extension specifies.
+- **Property:** a scalar volume becomes a named property, such as
+  conductivity or translucency, throughout the inside of those objects. The entry gives
+  its name and the namespace (a URI of your own, or your printer
+  maker's) that says what it means and its units. Values are stored as
+  they are, whatever their range.
+- **Material:** a scalar volume from 0 to 1 becomes one printing
+  material's share of the mix inside those objects (a `<v:composite>`
+  of base materials). The entry gives the material's name, as the
+  printer knows it, and a display color.
 
 Each volume is written on its own voxels as a stack of PNG images
 (16-bit by default), one per layer of voxels. Volumes not in the list
@@ -428,11 +437,15 @@ including **Bit Depth** and **Distance Range**.
 
 A file with level sets marks the Volumetric Extension as required, as
 the extension says it must, so software that doesn't support it
-should refuse the file rather than print it with parts missing.
+should refuse the file rather than print it with parts missing. So does
+a property marked Required. Color and material mixtures alone leave it
+optional, so other software prints the meshes without them; turn on
+**Require Volumetric Extension** when the part depends on them.
 `Read3mf` reads level sets back in as signed distance volumes named
-`surface`, and volumetric color as volumes `Cd.x`, `Cd.y` and `Cd.z`
-with the object's `object_id`, so a file read and saved again keeps
-them.
+`surface`, volumetric color as volumes `Cd.x`, `Cd.y` and `Cd.z`,
+properties as volumes named after the property, and materials as one
+volume per material, all with the object's `object_id` and attributes
+that let `Save3mf` write them back the same.
 
 The 3mf Consortium's viewer Gladius currently shows level sets turned
 180 degrees about Z compared with the extension's definition (its
@@ -468,15 +481,14 @@ Figure 3-1), which both SOPs follow.
   on the node naming them, but whatever depends on them is ignored.
 - Slicer-specific data, such as colors painted in Bambu Studio, is not
   currently read.
-- Of the Volumetric Extension, only level sets and color made from
-  image stacks are currently read. Volumetric material mixtures and
-  properties are skipped, and level sets and colors made from implicit
-  functions left out, each with a warning. Level sets are clipped to their
+- Of the Volumetric Extension, level sets, color, properties and
+  material mixtures made from image stacks are read; those made from
+  implicit functions are left out, with a warning. Level sets are clipped to their
   mesh's bounding box rather than the mesh itself (with a warning
   when the file asks for the mesh). A level set needing more voxels
   than **Maximum Voxels** (default 134 million, about 512³) stops the
-  import with an error; a color is read with larger voxels instead,
-  with a warning.
+  import with an error; a color, property or material is read with
+  larger voxels instead, with a warning.
 
 **Save3mf:**
 - The input must be triangles, including inside packed primitives,
@@ -494,9 +506,9 @@ Figure 3-1), which both SOPs follow.
   colors, unpack before saving.
 - A mirrored packed primitive that itself contains packed primitives
   can't be written; the save stops with an error. Unpack it first.
-- Of the Volumetric Extension, only level sets and color are
-  currently written, not material mixtures or other properties
-  carried by a volume. Volumes inside packed primitives, and volumes
-  whose voxels aren't evenly spaced (such as frustum-shaped ones),
-  stop the save with an error. Volumetric color isn't written for
-  instanced (packed) objects, with a warning.
+- Of the Volumetric Extension, level sets, color, properties (one
+  value per point) and material mixtures are written, as image stacks;
+  implicit functions are not yet. Volumes inside packed primitives, and
+  volumes whose voxels aren't evenly spaced (such as frustum-shaped
+  ones), stop the save with an error. Color, properties and materials
+  aren't written for instanced (packed) objects, with a warning.
