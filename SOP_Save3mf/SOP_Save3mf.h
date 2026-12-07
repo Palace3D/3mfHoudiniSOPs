@@ -133,11 +133,15 @@ private:
     // 3.3: Copyright, LicenseTerms, Rating and CreationDate metadata (parameters or out_* detail attributes);
     //      ModificationDate in ISO 8601 form (e.g. 2026-11-29T17:14:05-08:00); objects without a name get no
     //      name attribute; Mesh Name and File Name defaults changed (empty, and $HIP/my-model.3mf)
+    // 3.4: base materials from a string primitive attribute (Material Attribute, by default base_material), with
+    //      display colors from base_displaycolor: one <basematerials> group; an object's most common material as
+    //      its pid/pindex; triangles with a color of their own as multiproperties (material, then colorgroup)
     // 4.0: volumes (VDB or Houdini volumes) named in the Volumes list written with the 3mf Volumetric Extension:
     //      signed distance volumes as level set objects, color volumes as volumetric color of meshes and level
     //      sets, volumes as properties (<v:property>, scalar or vector) and as material mixtures (<v:composite> of base materials),
     //      one <v:volumedata> per object combining them, with their voxels as PNG image stacks under /3D/volumetric/;
-    //      a mesh with volume data and no surface color of its own gets no pid, so no default color covers its surface
+    //      a mesh with volume data and no surface color of its own gets no pid, so no default color covers its surface;
+    //      includes 3.4's base materials
     static constexpr const char*    EXPORTER_VERSION = "4.0";
     // Color for default object-level property, unless discovered otherwise
     static constexpr std::array<int, 3>    DEFAULT_COLOR = {0xff, 0xff, 0xff};
@@ -164,6 +168,7 @@ private:
     int                 VOLUMEBITDEPTH(fpreal t) { return evalInt("volumeBitDepth", 0, t) == 0 ? 8 : 16; }
     fpreal              DISTANCERANGE(fpreal t) { return evalFloat("distanceRange", 0, t); }
     bool                REQUIREVOLUMETRIC(fpreal t) { return evalInt("requireVolumetric", 0, t); }
+    void                MATERIALATTRIB(std::string& my_attrib, fpreal t) { UT_StringHolder result; evalString(result, "materialAttrib", 0, t); my_attrib = result.toStdString(); return;}
     std::string         filename;
     std::string         mesh;
     bool                flip = true;
@@ -202,6 +207,7 @@ private:
     int                 volumeBitDepth = 16;    // 8 or 16 bits per voxel in the PNG image stacks
     fpreal              distanceRange = 0.0;    // 0: the volume's own range of values; otherwise +/- this
     bool                requireVolumetric = false;  // mark the Volumetric Extension required for any volume data
+    std::string         materialAttrib;
 
     // Errors and warnings from the last save, put back on the node on each cook that doesn't save
     std::vector<std::string>    lastSaveErrors;
@@ -351,6 +357,38 @@ private:
     size_t          defaultColorLength = 0;
     bool            defaultColorUsed = false;
 
+    // Where saveColors() wrote the colorgroup colorgroupId in modelOutput, and whether anything refers to it. With
+    // base materials, a triangle whose Cd is its material's display color is written with the material alone, so
+    // the colorgroup can end up unused (a file read with Read3mf and saved back); then it's taken out again.
+    size_t          colorgroupPos = std::string::npos;
+    size_t          colorgroupLength = 0;
+    bool            colorgroupUsed = false;
+
+    // Base materials (see saveBaseMaterials()): each distinct name of the Material Attribute, with its display
+    // color as written (sRGB hex), in the order they first appear, as one <basematerials> group.
+    struct BaseMaterial {
+        std::string     name;
+        std::string     color;
+    };
+    std::vector<BaseMaterial>   baseMaterials;
+    int                         baseGroupId = -1;
+    // By primitive index: the index of the primitive's base material in baseMaterials, or -1 for none
+    std::vector<int>            primBase;
+    // Every primitive has a base material, so no default color group is needed
+    bool                        allPrimsHaveBase = false;
+    // Multiproperties for triangles with both a base material and a color: one group per colorgroup used, holding
+    // each (base index, color index) pair once
+    struct MultiGroup {
+        int                                 id = -1;
+        int                                 colorGroup = -1;
+        std::map<std::pair<int, int>, int>  index;
+        std::vector<std::pair<int, int>>    entries;
+    };
+    std::vector<MultiGroup>     multiGroups;
+    // By primitive index: the multiproperties group id and the entry for each of its three vertices (in the
+    // primitive's own vertex order), for triangles written as multiproperties
+    std::unordered_map<int, std::array<int, 4>> primMulti;
+
     // In order of prim number, which texture (resourceId) does this prim have? -1 means none.
     std::vector<int>    primTexts;
 
@@ -421,6 +459,7 @@ private:
     SOP_Save3mf::ErrorCode  saveColors(const GU_Detail* gdp);
     void                    defaultColor(const GU_Detail* gdp);
     SOP_Save3mf::ErrorCode  saveTextures(const GU_Detail* gdp);
+    SOP_Save3mf::ErrorCode  saveBaseMaterials(const GU_Detail* gdp);
     SOP_Save3mf::ErrorCode  doOutput();
     SOP_Save3mf::ErrorCode  save3mfArchive(const std::vector<SOP_Save3mf::FileEntry>& files_to_add);
     SOP_Save3mf::ErrorCode  clearData();

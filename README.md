@@ -399,6 +399,14 @@ back as a single object holding all the copies; split on
 `build_object_id` instead to keep parts built from components
 together as the parts they were.
 
+**Base materials.** `Save3mf` writes the printing material of each
+triangle (3mf base materials) from a string primitive attribute, by
+default `base_material`, with display colors from
+`base_displaycolor`. An object with one material names it once; a
+triangle with a color as well gets the color over its material. In an
+object with materials, every triangle needs one. `Read3mf` reads base
+materials back into the same attributes.
+
 With **Write Packed Primitives as Instances** on, `Save3mf` writes each distinct
 packed geometry once and places it with each packed primitive's
 transform. A mirrored copy (negative scale) is written as an object
@@ -515,3 +523,10 @@ Figure 3-1), which both SOPs follow.
   volumes whose voxels aren't evenly spaced (such as frustum-shaped
   ones), stop the save with an error. Color, properties and materials
   aren't written for instanced (packed) objects, with a warning.
+- A triangle with both a base material and a file texture can't
+  currently be written; the save stops with an error.
+- Multiproperties with a texture layer, as `Read3mf` brings them in,
+  aren't currently written back as layers: their triangles are saved
+  with their `Cd`, which `Read3mf` doesn't set for them, so they come
+  out white. Multiproperties of colors and a base material are saved
+  back as they were read.
