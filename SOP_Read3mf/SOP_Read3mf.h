@@ -207,6 +207,7 @@ namespace HDK_Sample {
         int id;
         PixelColor defaultColor;
         int defaultColorGroup = -1;
+        int defaultPindex = -1;         // the object's pindex: its default index into defaultColorGroup
         GU_DetailHandle objGdpHandle;
         // Where the object came from, for tagging packed primitives (see Read Instances as Packed Primitives)
         std::string name;               // the object's name attribute, or empty
@@ -525,6 +526,22 @@ namespace HDK_Sample {
 
         // key: basematerials id, value: array of bases (colors) in the group
         std::unordered_map<int, std::vector<PixelColor>>   basematDict;
+
+        // A base material's name and display color (decoded from sRGB with Convert sRGB)
+        struct BaseMaterialInfo {
+            std::string     name;
+            PixelColor      displayColor;
+        };
+        // key: basematerials id, value: its bases' names and display colors, for the base_material and
+        // base_displaycolor primitive attributes (basematDict holds the colors, for Cd)
+        std::unordered_map<int, std::vector<BaseMaterialInfo>>  baseMaterialDict;
+        // The base_material and base_displaycolor attributes of the object being read (made when its first triangle
+        // with a base material is read), and the detail they belong to
+        GU_Detail*          baseAttrGdp = nullptr;
+        GA_RWHandleS        baseName_h;
+        GA_RWHandleV3       baseColor_h;
+        void                setBaseMaterialAttrs(tinyxml2::XMLElement* element, const int objID, GU_Detail* objGdp,
+                                GA_Offset primOff);
 
         // key: texture2dgroup id (pid on triangles), value: the filename for this group's texture plus the uv coord array
         std::unordered_map<int, TextureGroupData>          texture2dgroupDict;

@@ -83,6 +83,16 @@ Primitive attributes, tagging every primitive with which 3mf
   An object placed several times has the same `build_object_id` in
   every copy, so this is what tells the copies apart.
 
+- `base_material` (string) and `base_displaycolor` (color) — the
+  name and display color of the triangle's base material (3mf Core
+  Specification), if it has one: the printing material it's made of,
+  from the triangle, its object, or the first layer of a
+  multiproperties group. Display colors are decoded with Convert sRGB,
+  as other colors are, and the triangle's `Cd` is its display color
+  (or its own color, over the material). [Node:sop/hdk_save3mf] writes
+  base materials from these attributes. With Only Geometry on, they
+  aren't read.
+
 NOTE:
     These survive merging multiple objects into one piece of
     geometry (via `<build>` instructions or components), so a file

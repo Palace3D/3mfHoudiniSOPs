@@ -127,6 +127,7 @@ static PRM_Name names[] = {
     PRM_Name("licenseterms", "License Terms (optional)"),   // 3mf header option
     PRM_Name("rating", "Rating (optional)"),                // 3mf header option
     PRM_Name("creationdate", "Creation Date (optional)"),   // 3mf header option
+    PRM_Name("materialAttrib", "Material Attribute"),       // String primitive attribute naming base materials
 };
 
 // SOP parameter defaults
@@ -156,6 +157,7 @@ static PRM_Default  creationdaten(0, "");
 static PRM_Default  splitn(0);
 static PRM_Default  objectattribn(0, "object_id"); // The attribute Read3mf writes
 static PRM_Default  allowpackedn(0);    // Off: packed input is an error, as in earlier versions
+static PRM_Default  materialattribn(0, "base_material"); // The attribute Read3mf writes
 
 // SOP parameter template
 // type, vector size, nameptr, defaultsptr, choiceptr, rangeptr, callbackfunc, ...
@@ -170,6 +172,7 @@ SOP_Save3mf::myTemplateList[] = {
     PRM_Template(PRM_TOGGLE,    1, &names[4], &debugfilesn, 0, 0, 0, 0, 1, "Preserve intermediate model files in your temp folder for inspection."),
     PRM_Template(PRM_TOGGLE,    1, &names[12], &splitn, 0, 0, 0, 0, 1, "Write one 3mf object per distinct value of the Object Attribute, instead of a single object for the whole input."),
     PRM_Template(PRM_STRING,    1, &names[13], &objectattribn, 0, 0, 0, 0, 1, "Primitive attribute holding each primitive's object id. With an integer attribute, the values (1 or greater) become the objects' ids in the file: with Split into Objects on, one object per value; with it off, the single object takes the first primitive's value. A string attribute can be used for splitting, with the objects numbered automatically. The default, object_id, is the attribute Read3mf adds."),
+    PRM_Template(PRM_STRING,    1, &names[19], &materialattribn, 0, 0, 0, 0, 1, "String primitive attribute naming each triangle's base material (3mf Core Specification), e.g. PA12, as the printer or print-prep software should know it. Triangles with the same name share one material. Display colors come from the base_displaycolor primitive attribute (linear, encoded with Convert sRGB), or else mid-gray. If an object has a material on any triangle, every triangle of that object needs one. The default, base_material, is the attribute Read3mf adds. Without the attribute, no materials are written."),
     PRM_Template(PRM_TOGGLE,    1, &names[14], &allowpackedn, 0, 0, 0, 0, 1, "Write packed primitives as 3mf instances: each distinct packed geometry is written once, as an object, and each packed primitive becomes a build item placing it with its transform. Packs inside packs become 3mf components. Off: packed primitives are an error; unpack them first."),
     PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf output file. The default, $HIP/my-model.3mf, writes it next to the hip file. If this parameter is empty and a detail string attribute out_filename is set, then that attribute value will be used."),
     PRM_Template(PRM_STRING,	1, &names[5], &meshn, 0, 0, 0, 0, 1, "Optional name for the objects in the 3mf file. Empty (the default): each object is named by its mesh_name primitive attribute, which Read3mf writes. Set: this name is given to every object, and any mesh_name attribute is ignored, with a warning. Handy for a model with a single object."),
@@ -446,6 +449,15 @@ SOP_Save3mf::clearData() {
     this->lastSaveErrors.clear();
     this->lastSaveWarnings.clear();
     this->packedHandles.clear();
+    this->colorgroupPos = std::string::npos;
+    this->colorgroupLength = 0;
+    this->colorgroupUsed = false;
+    this->baseMaterials.clear();
+    this->baseGroupId = -1;
+    this->primBase.clear();
+    this->allPrimsHaveBase = false;
+    this->multiGroups.clear();
+    this->primMulti.clear();
 
     return ErrorCode::SUCCESS;
 }
@@ -612,6 +624,7 @@ SOP_Save3mf::cookMySop(OP_Context &context)
     this->splitObjects = this->SPLITOBJECTS(t);
     this->OBJECTATTRIB(this->objectAttrib, t);
     this->allowPacked = this->ALLOWPACKED(t);
+    this->MATERIALATTRIB(this->materialAttrib, t);
 
     LOG_DEBUG(this->debug, "Entering cookMySop");
 
@@ -687,7 +700,6 @@ SOP_Save3mf::cookMySop(OP_Context &context)
     // We use the 3mf suffix. Check that the file name in the parameters is vaguely sensible.
     const std::string suffix = ".3mf";
     if (this->filename.empty()) {
-        std::cerr << "Error: no filename was provided for output." << std::endl;
         this->saveError("No file name given, so nothing was saved.");
         return this->error();
     }
@@ -696,12 +708,13 @@ SOP_Save3mf::cookMySop(OP_Context &context)
     }
 
     if ((myError = this->buildModel(this->gdp)) != SOP_Save3mf::ErrorCode::SUCCESS) {
-        std::cerr << "Error: Unable to build 3mf model from geometry. Error code was " << std::to_string(static_cast<int>(myError)) << std::endl;
-        // Most failures put their own error on the node. Make sure there's always one, so a failed save
-        // never looks like a successful one.
+        LOG_DEBUG(this->debug, "buildModel() failed with error code " << static_cast<int>(myError));
+        // Most failures put their own error on the node (and the console). Make sure there's always one, so a
+        // failed save never looks like a successful one.
         if (this->lastSaveErrors.empty()) {
             this->saveError("Unable to build the 3mf model from the geometry; see the console for details.");
         }
+        std::cerr << this->messagePrefix() << this->filename << " was not saved." << std::endl;
         return this->error();
     }
 
@@ -713,10 +726,11 @@ SOP_Save3mf::cookMySop(OP_Context &context)
 
     // We've built the model (as an output string). Now save it to the file system.
     if ((myError = this->doOutput()) != SOP_Save3mf::ErrorCode::SUCCESS) {
-        std::cerr << "Error: Unable to finish writing model to file. Error code was " << std::to_string(static_cast<int>(myError)) << std::endl;
+        LOG_DEBUG(this->debug, "doOutput() failed with error code " << static_cast<int>(myError));
         if (this->lastSaveErrors.empty()) {
             this->saveError("Unable to write the 3mf file " + this->filename + "; see the console for details.");
         }
+        std::cerr << this->messagePrefix() << this->filename << " was not saved." << std::endl;
         return this->error();
     }
 
@@ -907,16 +921,24 @@ SOP_Save3mf::buildModel(const GU_Detail* gdp) {
     // the front part of the 3mf file. We check for textures before colors in
     // case of base color textures, which we just treat as colors.
     if ((myError = this->saveTextures(geo)) != SOP_Save3mf::ErrorCode::SUCCESS) {
-        std::cerr << "Error: Unable to gather model texture information. Error code was "
-            << std::to_string(static_cast<int>(myError)) << std::endl;
+        if (this->lastSaveErrors.empty()) {
+            this->saveError("Unable to gather the geometry's textures; see the console for details.");
+        }
         return ErrorCode::BAD_GEO;
     }
 
     // Now gather color information.
     if ((myError = this->saveColors(geo)) != SOP_Save3mf::ErrorCode::SUCCESS) {
-        std::cerr << "Error: Unable to gather model color information. Error code was "
-            << std::to_string(static_cast<int>(myError)) << std::endl;
+        if (this->lastSaveErrors.empty()) {
+            this->saveError("Unable to gather the geometry's colors; see the console for details.");
+        }
         return ErrorCode::BAD_GEO;
+    }
+
+    // Base materials, and the multiproperties for triangles that have a color as well. They refer to the color
+    // groups, so they come after them.
+    if ((myError = this->saveBaseMaterials(geo)) != SOP_Save3mf::ErrorCode::SUCCESS) {
+        return myError;
     }
 
     // Create a default color group and color if needed.
@@ -933,7 +955,9 @@ SOP_Save3mf::buildModel(const GU_Detail* gdp) {
         // Without packed primitives, the whole input as in earlier versions (prims null: every point).
         const std::vector<GA_Offset>* which = (geo == gdp) ? nullptr : &topPrims;
         if (this->write3mfObjectMesh(geo, this->objectId, topName, which) != ErrorCode::SUCCESS) {
-            std::cerr << "Error: Unable to write out object mesh." << std::endl;
+            if (this->lastSaveErrors.empty()) {
+                this->saveError("Unable to write out the object's mesh; see the console for details.");
+            }
             return ErrorCode::BAD_GEO;
         }
         items.push_back({this->objectId, SOP_Save3mf::TRANSFORM_TRIVIAL});
@@ -948,7 +972,10 @@ SOP_Save3mf::buildModel(const GU_Detail* gdp) {
         LOG_DEBUG(this->debug, "Writing object " << thisObjectId << " (" << part.name << ") with "
             << part.prims.size() << " primitives");
         if (this->write3mfObjectMesh(geo, thisObjectId, part.name, &part.prims) != ErrorCode::SUCCESS) {
-            std::cerr << "Error: Unable to write out the mesh for object " << part.name << "." << std::endl;
+            if (this->lastSaveErrors.empty()) {
+                this->saveError("Unable to write out the mesh for object " + std::to_string(thisObjectId)
+                    + "; see the console for details.");
+            }
             return ErrorCode::BAD_GEO;
         }
         items.push_back({thisObjectId, SOP_Save3mf::TRANSFORM_TRIVIAL});
@@ -974,6 +1001,14 @@ SOP_Save3mf::buildModel(const GU_Detail* gdp) {
     if (items.empty()) {
         this->saveError("There's no geometry to save.");
         return ErrorCode::BAD_GEO;
+    }
+
+    // With base materials, triangles whose color is their material's display color are written with the
+    // material alone, so the colorgroup may be unused (e.g. a file read with Read3mf and saved back). Take it out,
+    // so a reader doesn't take the file for one with colors.
+    if (!this->baseMaterials.empty() && this->colorgroupId >= 0 && !this->colorgroupUsed
+        && this->colorgroupPos != std::string::npos) {
+        this->modelOutput.erase(this->colorgroupPos, this->colorgroupLength);
     }
 
     // End of the model information
@@ -1057,12 +1092,68 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
         return (prims == nullptr) ? static_cast<int>(ptIndex) : localIndex[ptIndex];
     };
 
+    // The primitives to write: all of them, or the given ones
+    std::vector<GA_Offset> allPrims;
+    if (prims == nullptr) {
+        for (GA_Iterator it(gdp->getPrimitiveRange()); !it.atEnd(); ++it) {
+            allPrims.push_back(*it);
+        }
+    }
+    const std::vector<GA_Offset> &primList = (prims == nullptr) ? allPrims : *prims;
+    LOG_DEBUG(this->debug, "In write we have " << primList.size() << " primitives.");
+
+    // Base materials (see saveBaseMaterials()). An object with a material on any triangle needs one on every
+    // triangle: 3mf would give the others the object's default, which would be a guess. Its default property is
+    // its most common material among the triangles written with a material alone, so those need no pid of their own.
+    bool useMaterials = false;
+    int objectBase = -1;
+    if (!this->baseMaterials.empty() && !primList.empty()) {
+        size_t without = 0;
+        std::map<int, size_t> count;
+        for (GA_Offset off : primList) {
+            const GA_Index i = gdp->primitiveIndex(off);
+            const int b = (i < static_cast<GA_Index>(this->primBase.size())) ? this->primBase[i] : -1;
+            if (b < 0) {
+                ++without;
+            } else if (this->primMulti.find(static_cast<int>(i)) == this->primMulti.end()) {
+                ++count[b];
+            }
+        }
+        if (without < primList.size()) {
+            if (without > 0) {
+                std::string which = objName.empty() ? ("Object " + std::to_string(objId))
+                                                    : ("Object '" + objName + "' (id " + std::to_string(objId) + ")");
+                this->saveError(which + " has " + std::to_string(without) + " triangle(s) with no '"
+                    + this->materialAttrib + "' value, while its other triangles have one. In 3mf, an object with "
+                    "a base material on any triangle needs one on every triangle. Give those triangles a material, "
+                    "or make them an object of their own (Split into Objects).");
+                return ErrorCode::BAD_GEO;
+            }
+            useMaterials = true;
+            objectBase = this->primBase[gdp->primitiveIndex(primList.front())];
+            size_t best = 0;
+            for (const auto &c : count) {
+                if (c.second > best) {
+                    best = c.second;
+                    objectBase = c.first;
+                }
+            }
+        }
+    }
+
     // First add the object string with default property info
     std::string uuid_str = generatePseudoUUID();
     this->modelOutput.append("<object id=\"" + std::to_string(objId));
     this->modelOutput.append("\"" + nameAttribute(objName) + " type=\"model\" pid=\"");
-    this->modelOutput.append(std::to_string(this->defaultColorResource));
-    this->modelOutput.append("\" pindex=\"0\" p:UUID=\"" + uuid_str + "\">\n");
+    if (useMaterials) {
+        this->modelOutput.append(std::to_string(this->baseGroupId) + "\" pindex=\"" + std::to_string(objectBase));
+    } else {
+        this->modelOutput.append(std::to_string(this->defaultColorResource) + "\" pindex=\"0");
+        if (this->defaultColorResource == this->colorgroupId) {
+            this->colorgroupUsed = true;
+        }
+    }
+    this->modelOutput.append("\" p:UUID=\"" + uuid_str + "\">\n");
 
     this->modelOutput.append(" <mesh>\n");
 
@@ -1097,16 +1188,6 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
     // write all the triangles
     this->modelOutput.append("  <triangles>\n");
 
-    // The primitives to write: all of them, or the given ones
-    std::vector<GA_Offset> allPrims;
-    if (prims == nullptr) {
-        for (GA_Iterator it(gdp->getPrimitiveRange()); !it.atEnd(); ++it) {
-            allPrims.push_back(*it);
-        }
-    }
-    const std::vector<GA_Offset> &primList = (prims == nullptr) ? allPrims : *prims;
-    LOG_DEBUG(this->debug, "In write we have " << primList.size() << " primitives.");
-
     //printPrimTextCoords(this->primTextCoords, this->debug);
     for (GA_Offset primOffset : primList) {
       const GA_Primitive *primPtr = gdp->getPrimitive(primOffset);
@@ -1134,6 +1215,27 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
         LOG_DEBUG(false, "    My points in order are " + std::to_string(myPoints[0]) + ", "
             + std::to_string(myPoints[1]) + ", " + std::to_string(myPoints[2]));
         
+        // With base materials: multiproperties for a triangle with a color of its own, otherwise the material,
+        // with no pid if it's the object's default. (Base materials MUST NOT form gradients, so p1 alone.)
+        if (useMaterials) {
+            st << "    <triangle v1=\"" << myPoints[0] << "\" v2=\"" << myPoints[1] << "\" v3=\"" << myPoints[2] << "\"";
+            auto multi = this->primMulti.find(static_cast<int>(primIndex));
+            if (multi != this->primMulti.end()) {
+                int m1 = multi->second[1];
+                int m3 = multi->second[3];
+                if (flipWinding) {
+                    std::swap(m1, m3);
+                }
+                st << " pid=\"" << multi->second[0] << "\" p1=\"" << m1 << "\" p2=\"" << multi->second[2]
+                   << "\" p3=\"" << m3 << "\"";
+            } else if (this->primBase[primIndex] != objectBase) {
+                st << " pid=\"" << this->baseGroupId << "\" p1=\"" << this->primBase[primIndex] << "\"";
+            }
+            st << "/>\n";
+            this->modelOutput.append(st.str());
+            continue;
+        }
+
         // Does this primitive have texture?
         if (this->hasFileTexture && this->primTexts[primIndex] >= 0) {
             int textGroupId = this->primTextGroup[primIndex];
@@ -1164,6 +1266,9 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
                 << "\" p1=\"" << std::to_string(index) << "\"/>\n";
         } else {
             // Remember that in 3mf, points and vertices are the same thing
+            if (this->colorType != ColorTypes::NONE) {
+                this->colorgroupUsed = true; // every case below but NONE refers to colorgroupId
+            }
             switch (this->colorType) {
             // Using point color in Houdini. There will be one color per point in the color group.
             case ColorTypes::POINT:
@@ -1269,10 +1374,19 @@ SOP_Save3mf::write3mfItem(const GU_Detail* gdp, int objectId) {
 //
 // Put an error or warning from a save on the node, and remember it. Houdini clears a node's messages at the
 // start of every cook, and the node usually cooks again soon after a save, so showLastSaveMessages() puts
-// them back on each cook that doesn't save, until the next save.
+// them back on each cook that doesn't save, until the next save. Each is also printed to the console, with the
+// node's path, so it's there for a save run from hython or a script, where nobody sees the node.
 //
+std::string
+SOP_Save3mf::messagePrefix() {
+    UT_String path;
+    this->getFullPath(path);
+    return std::string("Save3mf ") + (path.isstring() ? path.buffer() : "") + ": ";
+}
+
 void
 SOP_Save3mf::saveError(const std::string& message) {
+    std::cerr << this->messagePrefix() << "Error: " << message << std::endl;
     this->addError(SOP_MESSAGE, message.c_str());
     this->lastSaveErrors.push_back(message);
 }
@@ -1285,6 +1399,7 @@ SOP_Save3mf::saveWarning(const std::string& message) {
             return;
         }
     }
+    std::cerr << this->messagePrefix() << "Warning: " << message << std::endl;
     this->addWarning(SOP_MESSAGE, message.c_str());
     this->lastSaveWarnings.push_back(message);
 }
@@ -1339,7 +1454,6 @@ SOP_Save3mf::checkPrimitives(const GU_Detail* gdp, const std::string& where) {
     if (numPacked > 0) {
         std::string message = "The input contains " + std::to_string(numPacked)
             + " packed primitive(s). Unpack them first, or turn on Write Packed Primitives as Instances.";
-        std::cerr << "Error: " << message << std::endl;
         this->saveError(message);
         return ErrorCode::BAD_GEO;
     }
@@ -1347,7 +1461,6 @@ SOP_Save3mf::checkPrimitives(const GU_Detail* gdp, const std::string& where) {
         std::string message = "3mf requires mesh faces to be triangles, but " + std::to_string(numOther)
             + " primitive(s)" + where + " are not triangles. The first is primitive " + std::to_string(firstOther)
             + ", with " + std::to_string(firstOtherVerts) + " vertices. Triangulate first, e.g. with a Divide SOP.";
-        std::cerr << "Error: " << message << std::endl;
         this->saveError(message);
         return ErrorCode::BAD_GEO;
     }
@@ -1516,7 +1629,6 @@ SOP_Save3mf::checkObjectIds(const GU_Detail* gdp, const std::vector<GA_Offset>& 
                 + " on primitive " + std::to_string(gdp->primitiveIndex(off)) + where + ", but 3mf object ids "
                 "must be 1 or greater. Change the values (e.g. add 1), or delete the attribute to have the objects "
                 "numbered automatically.";
-            std::cerr << "Error: " << message << std::endl;
             this->saveError(message);
             return ErrorCode::BAD_GEO;
         }
@@ -1889,7 +2001,15 @@ SOP_Save3mf::saveTextures(const GU_Detail* gdp) {
             LOG_DEBUG(this->debug, "    No texture on this primitive.");
             continue;
         }
-        
+        // Only a shader with a base color (a Principled Shader, as Read3mf makes for colors and textures) says
+        // anything Save3mf can write. Others, such as the layer-mixing nodes Read3mf makes for multiproperties,
+        // don't: the triangle's color is in Cd, as Read3mf blends it there.
+        if (!shaderNode->hasParm("basecolor_useTexture") || !shaderNode->hasParm("basecolor")) {
+            this->primTexts.push_back(-1);
+            LOG_DEBUG(this->debug, "    The shader " << shaderstring << " has no base color, so its color is Cd's.");
+            continue;
+        }
+
         // Check which type of texture -- returns 0 or 1 (false or true)
         int useTexture = shaderNode->evalInt("basecolor_useTexture", /* component index */ 0, this->t);
         if (useTexture == 0) {
@@ -2315,6 +2435,7 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
         return ErrorCode::SUCCESS;
     }
 
+    this->colorgroupPos = this->modelOutput.size();
     this->modelOutput.append("<m:colorgroup id=\"" + std::to_string(this->resourceId) + "\">\n");
     this->colorgroupId = this->resourceId;
     ++this->resourceId;
@@ -2437,9 +2558,226 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
     }
     }
     this->modelOutput.append("</m:colorgroup>\n");
+    this->colorgroupLength = this->modelOutput.size() - this->colorgroupPos;
 
     LOG_DEBUG(this->debug, "Exiting saveColors");
 
+    return ErrorCode::SUCCESS;
+}
+
+
+//
+// Base materials (3mf Core Specification, chapter 5), from the Material Attribute (by default base_material), a
+// string primitive attribute naming each triangle's material. An empty name means no material. Each distinct name
+// becomes one <base> of a single <basematerials> group, in the order the names first appear, with its display
+// color from the base_displaycolor primitive attribute (linear, encoded as sRGB with Convert sRGB, as colors are),
+// or else mid-gray. Base material names SHOULD be unique (Core Specification), so triangles with the same name
+// share one <base>, and if they give it different display colors, the first is used, with a warning.
+//
+// A triangle with a material and a color of its own (Cd, or a shader's base color) is written as multiproperties,
+// the material as the first layer and its colorgroup over it (3mf Materials Extension, chapter 5): a colorgroup pid
+// on the triangle would replace the material, not color it. A triangle whose color is its material's display
+// color (to the byte, as written) counts as having no color of its own, so a file read with Read3mf, which gives
+// such triangles their display color as Cd, is saved back with plain base materials. One multiproperties group is
+// written per colorgroup used, holding each (material, color) pair once.
+//
+// Base materials with file textures on the same triangles would need a texture layer in the multiproperties,
+// which isn't written yet: the save stops with an error. Whether every triangle of an object has a material is
+// checked as each object is written (write3mfObjectMesh()), since objects are only known then.
+//
+SOP_Save3mf::ErrorCode
+SOP_Save3mf::saveBaseMaterials(const GU_Detail* gdp) {
+    LOG_DEBUG(this->debug, "Entering saveBaseMaterials");
+    if (this->materialAttrib.empty()) {
+        return ErrorCode::SUCCESS;
+    }
+    const GA_Attribute* attr = gdp->findPrimitiveAttribute(this->materialAttrib.c_str());
+    if (attr == nullptr) {
+        LOG_DEBUG(this->debug, "No " << this->materialAttrib << " primitive attribute, so no base materials");
+        return ErrorCode::SUCCESS;
+    }
+    GA_ROHandleS name_h(attr);
+    if (!name_h.isValid()) {
+        this->saveWarning("The Material Attribute '" + this->materialAttrib + "' isn't a string attribute, so no "
+            "base materials were written. It needs to be a string primitive attribute naming each triangle's "
+            "material, e.g. s@" + this->materialAttrib + " = \"PA12\";");
+        return ErrorCode::SUCCESS;
+    }
+    GA_ROHandleV3 color_h(gdp, GA_ATTRIB_PRIMITIVE, "base_displaycolor");
+
+    const GA_Size numPrims = gdp->getNumPrimitives();
+    this->primBase.assign(static_cast<size_t>(numPrims), -1);
+    std::unordered_map<std::string, int> indexOf;
+    std::string conflictName;   // a material given two display colors, for the warning
+    GA_Size withMaterial = 0;
+    for (GA_Iterator it(gdp->getPrimitiveRange()); !it.atEnd(); ++it) {
+        const UT_StringHolder &n = name_h.get(*it);
+        if (!n.isstring()) {
+            continue;
+        }
+        const std::string name = n.toStdString();
+        std::array<float, 3> display = {0.5f, 0.5f, 0.5f};
+        if (color_h.isValid()) {
+            const UT_Vector3 c = color_h.get(*it);
+            display = {c.x(), c.y(), c.z()};
+        }
+        const std::string hex = convertColor(display, this->convertSRGB);
+        int index;
+        auto found = indexOf.find(name);
+        if (found == indexOf.end()) {
+            index = static_cast<int>(this->baseMaterials.size());
+            indexOf[name] = index;
+            this->baseMaterials.push_back({name, hex});
+        } else {
+            index = found->second;
+            if (this->baseMaterials[index].color != hex && conflictName.empty()) {
+                conflictName = name;
+            }
+        }
+        this->primBase[gdp->primitiveIndex(*it)] = index;
+        ++withMaterial;
+    }
+    if (this->baseMaterials.empty()) {
+        LOG_DEBUG(this->debug, "The " << this->materialAttrib << " attribute is empty everywhere");
+        return ErrorCode::SUCCESS;
+    }
+    if (!conflictName.empty()) {
+        this->saveWarning("Triangles with the base material '" + conflictName + "' (and perhaps others) have "
+            "different base_displaycolor values, but a material has one display color: the first triangle's was "
+            "used.");
+    }
+    this->allPrimsHaveBase = (withMaterial == numPrims);
+
+    // File textures on triangles with a material: not written together yet
+    if (this->hasFileTexture) {
+        GA_Size both = 0;
+        GA_Index first = -1;
+        for (GA_Index i = 0; i < numPrims; ++i) {
+            if (this->primBase[i] >= 0 && i < static_cast<GA_Index>(this->primTexts.size()) && this->primTexts[i] >= 0) {
+                if (both == 0) {
+                    first = i;
+                }
+                ++both;
+            }
+        }
+        if (both > 0) {
+            this->saveError(std::to_string(both) + " triangle(s) have both a base material (the '"
+                + this->materialAttrib + "' attribute) and a file texture, starting with primitive "
+                + std::to_string(first) + ". Save3mf doesn't yet write a texture over a base material. Remove "
+                "the material or the texture from those triangles.");
+            return ErrorCode::BAD_GEO;
+        }
+    }
+
+    // The colors of the colorgroup, by index, as written
+    std::vector<std::string> groupColors;
+    if (this->colorgroupId >= 0) {
+        const ColorGroup &group = this->colorsByGroup[this->colorgroupId];
+        groupColors.resize(group.colorIndex.size());
+        for (const auto &entry : group.colorIndex) {
+            if (entry.second >= 0 && entry.second < static_cast<int>(groupColors.size())) {
+                groupColors[entry.second] = entry.first;
+            }
+        }
+    }
+
+    // The resource ids: the base group first, since the multiproperties refer to it
+    this->baseGroupId = this->resourceId++;
+
+    for (GA_Index i = 0; i < numPrims; ++i) {
+        const int base = this->primBase[i];
+        if (base < 0) {
+            continue;
+        }
+        // The triangle's own color, if any: its colorgroup and the color index of each vertex
+        int group = -1;
+        std::array<int, 3> ci = {0, 0, 0};
+        std::array<std::string, 3> hex;
+        auto pc = this->primColorDict.find(static_cast<int>(i));
+        if (pc != this->primColorDict.end()) {
+            group = this->primColorTextureGroupId;
+            ci = {pc->second.index, pc->second.index, pc->second.index};
+            const std::string h = convertColor(pc->second.color, this->convertSRGB);
+            hex = {h, h, h};
+        } else if (this->colorType != ColorTypes::NONE && this->colorgroupId >= 0) {
+            group = this->colorgroupId;
+            if (this->colorType == ColorTypes::DETAIL) {
+                ci = {0, 0, 0};
+            } else {
+                const ColorGroup &cg = this->colorsByGroup[this->colorgroupId];
+                auto found = cg.colorIndices.find(static_cast<int>(i));
+                if (found == cg.colorIndices.end()) {
+                    continue; // No recorded color: the material alone
+                }
+                ci = found->second;
+                if (this->colorType == ColorTypes::PRIM) {
+                    ci = {ci[0], ci[0], ci[0]};
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                hex[k] = (ci[k] >= 0 && ci[k] < static_cast<int>(groupColors.size())) ? groupColors[ci[k]] : "";
+            }
+        } else {
+            continue; // No color: the material alone
+        }
+        // The material's own display color counts as no color
+        const std::string &display = this->baseMaterials[base].color;
+        if (hex[0] == display && hex[1] == display && hex[2] == display) {
+            continue;
+        }
+
+        // A multiproperties entry for each vertex
+        MultiGroup* multi = nullptr;
+        for (MultiGroup &m : this->multiGroups) {
+            if (m.colorGroup == group) {
+                multi = &m;
+                break;
+            }
+        }
+        if (multi == nullptr) {
+            MultiGroup m;
+            m.id = this->resourceId++;
+            m.colorGroup = group;
+            this->multiGroups.push_back(m);
+            multi = &this->multiGroups.back();
+            if (group == this->colorgroupId) {
+                this->colorgroupUsed = true;
+            }
+        }
+        std::array<int, 4> entry;
+        entry[0] = multi->id;
+        for (int k = 0; k < 3; ++k) {
+            const std::pair<int, int> key(base, ci[k]);
+            auto found = multi->index.find(key);
+            if (found == multi->index.end()) {
+                const int n = static_cast<int>(multi->entries.size());
+                multi->index[key] = n;
+                multi->entries.push_back(key);
+                entry[k + 1] = n;
+            } else {
+                entry[k + 1] = found->second;
+            }
+        }
+        this->primMulti[static_cast<int>(i)] = entry;
+    }
+
+    // Write them
+    this->modelOutput.append("<basematerials id=\"" + std::to_string(this->baseGroupId) + "\">\n");
+    for (const BaseMaterial &b : this->baseMaterials) {
+        this->modelOutput.append("  <base name=\"" + xmlEscape(b.name) + "\" displaycolor=\"#" + b.color + "\"/>\n");
+    }
+    this->modelOutput.append("</basematerials>\n");
+    for (const MultiGroup &m : this->multiGroups) {
+        this->modelOutput.append("<m:multiproperties id=\"" + std::to_string(m.id) + "\" pids=\""
+            + std::to_string(this->baseGroupId) + " " + std::to_string(m.colorGroup) + "\">\n");
+        for (const auto &e : m.entries) {
+            this->modelOutput.append("  <m:multi pindices=\"" + std::to_string(e.first) + " "
+                + std::to_string(e.second) + "\"/>\n");
+        }
+        this->modelOutput.append("</m:multiproperties>\n");
+    }
+    LOG_DEBUG(this->debug, "Wrote " << this->baseMaterials.size() << " base materials and "
+        << this->multiGroups.size() << " multiproperties groups");
     return ErrorCode::SUCCESS;
 }
 
@@ -2452,6 +2790,11 @@ void
 SOP_Save3mf::defaultColor(const GU_Detail* gdp) {
     LOG_DEBUG(this->debug, "Entering defaultColor");
 
+    // Every primitive has a base material, which is each object's default property, so nothing would use it
+    if (this->allPrimsHaveBase) {
+        LOG_DEBUG(this->debug, "Every primitive has a base material, so no default color group");
+        return;
+    }
     if (this->colorType == ColorTypes::NONE
         || this->defaultColorResource == -1) {
         LOG_DEBUG(this->debug, "Making a default color group");
@@ -2759,10 +3102,17 @@ SOP_Save3mf::doOutput() {
         LOG_DEBUG(false, "Archive path is " + entry.archive_path);
     }
 
-    save3mfArchive(this->files_to_add);
+    // Zip the files into the 3mf file. A failure here (the file open in another program, say, or a folder that
+    // can't be written) used to go unreported.
+    ErrorCode zipError = save3mfArchive(this->files_to_add);
+    cleanupFiles(tmp_path, this->debugfiles);
+    if (zipError != ErrorCode::SUCCESS) {
+        this->saveError("Unable to write the 3mf file " + this->filename + ". Check that its folder exists and can "
+            "be written to, and that the file isn't open in another program.");
+        return zipError;
+    }
 
     LOG_DEBUG(this->debug, "Exiting doOutput");
-    cleanupFiles(tmp_path, this->debugfiles);
     return ErrorCode::SUCCESS;
 }
 
@@ -2820,7 +3170,8 @@ SOP_Save3mf::save3mfArchive(const std::vector<SOP_Save3mf::FileEntry>& files_to_
 
         if (err != Z_OK) {
             std::cerr << "Error: Could not open archive entry: " << entry.archive_path << std::endl;
-            continue; // Should do something better here.
+            zipClose(zip, nullptr);
+            return ErrorCode::ZIP_FAILURE;
         }
 
         // Write the file data into the open entry
@@ -2828,6 +3179,9 @@ SOP_Save3mf::save3mfArchive(const std::vector<SOP_Save3mf::FileEntry>& files_to_
 
         if (err != Z_OK) {
             std::cerr << "Error: Failed writing data to archive entry: " << entry.archive_path << std::endl;
+            zipCloseFileInZip(zip);
+            zipClose(zip, nullptr);
+            return ErrorCode::ZIP_FAILURE;
         }
 
         // Close current entry

@@ -1249,6 +1249,10 @@ SOP_Read3mf::clearData() {
     this->objectDict.clear();
     this->colorDict.clear();
     this->basematDict.clear();
+    this->baseMaterialDict.clear();
+    this->baseAttrGdp = nullptr;
+    this->baseName_h.clear();
+    this->baseColor_h.clear();
     this->texture2dgroupDict.clear();
     this->multiDict.clear();
     this->vertexDict.clear();
@@ -3466,6 +3470,7 @@ SOP_Read3mf::handleBasematerials(XMLElement* element) {
     LOG_DEBUG(this->debug, "Entering handleBasematerial");
 
     std::vector<PixelColor> colorArray;
+    std::vector<BaseMaterialInfo> infoArray;
     int id;
     
     tinyxml2::XMLError result = element->QueryIntAttribute("id", &id);
@@ -3496,6 +3501,8 @@ SOP_Read3mf::handleBasematerials(XMLElement* element) {
             }
             LOG_DEBUG(false, "Base color returned is " << color);
             colorArray.push_back(color);
+            const char* baseName = descendant->Attribute("name");
+            infoArray.push_back({baseName ? std::string(baseName) : std::string(), color});
         }
     }
     for (int i = 0; i < colorArray.size(); i++) {
@@ -3503,6 +3510,7 @@ SOP_Read3mf::handleBasematerials(XMLElement* element) {
     }
     
     basematDict[id] = colorArray;
+    baseMaterialDict[id] = infoArray;
 
     LOG_DEBUG(this->debug, "Exiting handleBasematerials");
 
@@ -5154,6 +5162,7 @@ SOP_Read3mf::handleObject(XMLElement* element) {
         }
         
         LOG_DEBUG(this->debug, "Object id " << id << " has pindex " << pindex << ".");
+        objectDict[id]->defaultPindex = pindex;
 
         PixelColor defaultColor = DEFAULT_COLOR; // This also covers the case where pid == -1
         auto itc = colorDict.find(pid);
@@ -5212,6 +5221,9 @@ SOP_Read3mf::handleObject(XMLElement* element) {
             GU_Detail* new_gdp = new GU_Detail();
             objectDict[id]->objGdpHandle.allocateAndSet(new_gdp, true);
             GU_Detail* objGdp = objectDict[id]->objGdpHandle.gdpNC();
+            // A new detail can have the address of one freed earlier, so the base material attributes are
+            // looked up afresh for it
+            this->baseAttrGdp = nullptr;
 
             LOG_DEBUG(false, "Added objGdp for object id " << id);
 
@@ -5831,6 +5843,11 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
         return ErrorCode::SUCCESS;
     }
 
+    // The triangle's base material, if it has one, as primitive attributes
+    if (!this->baseMaterialDict.empty()) {
+        this->setBaseMaterialAttrs(element, objID, objGdp, primOff);
+    }
+
     int pid = -1; // This will be the actual value found for the groupid on the triangle in the 3mf file
     int groupID; // The index for a colorgroup, texture2dgroup, etc. -- if pid not set, this will be set to the default
     bool opaque; // First layers of multiproperties and almost all regular textures will need to be opaque
@@ -6178,6 +6195,27 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
                 return ErrorCode::OTHER;
             }
         }
+        // Cd: the layers blended, as the shaders show them, at each corner, so the triangle's color is in Cd as it
+        // is for a plain colorgroup, and Save3mf writes it back. (Over a base material, a fully opaque color is
+        // that color.) Not where a layer is a texture: one color per corner would lose its detail, and the texture
+        // comes back through its own layer attributes.
+        if (std::find(multiTypes->begin(), multiTypes->end(), MultiType::TEXTURE) == multiTypes->end()) {
+            auto itm = this->multiDict.find(groupID);
+            if (itm != this->multiDict.end()) {
+                std::vector<PixelColor> blended(3);
+                const int corners[3] = {p1, p2, p3};
+                bool ok = true;
+                for (int k = 0; k < 3 && ok; ++k) {
+                    ok = corners[k] >= 0 && corners[k] < static_cast<int>(itm->second.multiPindices.size())
+                         && colorFromMulti(itm->second, corners[k], blended[k]) == ErrorCode::SUCCESS;
+                }
+                if (ok && setColorAttrs(objGdp, groupID, defaultColor, &blended, true, false, nullptr, poly, 0, 1, 2,
+                                        Cd_h, alpha_h) != ErrorCode::SUCCESS) {
+                    std::cerr << "Error: Unable to set the blended color on a triangle for object id " << objID << std::endl;
+                    return ErrorCode::OTHER;
+                }
+            }
+        }
         // Set the shader to use
         if (material_h.isValid()) {
             material_h.set(primOff, lastShader);
@@ -6256,3 +6294,65 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
     return ErrorCode::SUCCESS;
 }
 } // end HDK_Sample
+
+
+//
+// Set the base_material and base_displaycolor primitive attributes of the triangle primOff from its base material,
+// if it has one: from the triangle's pid and p1 (base materials can't form gradients, so p1 is enough), or the
+// object's pid and pindex for a triangle without a pid, or the first layer of a multiproperties group (where a
+// material MUST be the first layer). Save3mf writes base materials from these attributes, so they survive a read and
+// save. The attributes are made on the object's detail the first time one of its triangles needs them.
+//
+void
+SOP_Read3mf::setBaseMaterialAttrs(XMLElement* element, const int objID, GU_Detail* objGdp, GA_Offset primOff) {
+    const ObjectData* object = this->objectDict[objID];
+    int pid = -1;
+    int index = -1;
+    if (element->QueryIntAttribute("pid", &pid) == tinyxml2::XML_SUCCESS) {
+        if (element->QueryIntAttribute("p1", &index) != tinyxml2::XML_SUCCESS) {
+            index = object->defaultPindex;
+        }
+    } else {
+        pid = object->defaultColorGroup;
+        index = object->defaultPindex;
+    }
+    if (pid < 0 || index < 0) {
+        return;
+    }
+
+    // A multiproperties group whose first layer is a base material: that layer's index for this entry (a pindices
+    // list shorter than the pids list means index 0, Materials Extension)
+    auto multi = this->multiDict.find(pid);
+    if (multi != this->multiDict.end()) {
+        const MultiData &data = multi->second;
+        if (data.multiTypes.empty() || data.multiTypes[0] != MultiType::BASE || data.multiPids.empty()
+            || index >= static_cast<int>(data.multiPindices.size())) {
+            return;
+        }
+        const std::vector<int> &pindices = data.multiPindices[index];
+        pid = data.multiPids[0];
+        index = pindices.empty() ? 0 : pindices[0];
+    }
+
+    auto found = this->baseMaterialDict.find(pid);
+    if (found == this->baseMaterialDict.end() || index < 0 || index >= static_cast<int>(found->second.size())) {
+        return;
+    }
+    const BaseMaterialInfo &info = found->second[index];
+
+    if (this->baseAttrGdp != objGdp) {
+        this->baseName_h.bind(objGdp->addStringTuple(GA_ATTRIB_PRIMITIVE, "base_material", 1));
+        GA_Attribute* colorAttr = objGdp->addFloatTuple(GA_ATTRIB_PRIMITIVE, "base_displaycolor", 3);
+        if (colorAttr != nullptr) {
+            colorAttr->setTypeInfo(GA_TYPE_COLOR);
+        }
+        this->baseColor_h.bind(colorAttr);
+        this->baseAttrGdp = objGdp;
+    }
+    if (this->baseName_h.isValid()) {
+        this->baseName_h.set(primOff, UT_StringHolder(info.name));
+    }
+    if (this->baseColor_h.isValid()) {
+        this->baseColor_h.set(primOff, info.displayColor.rgb);
+    }
+}
