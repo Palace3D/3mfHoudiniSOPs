@@ -37,7 +37,9 @@ attribute (by default `base_material`). See Base Materials, below.
 
 The input's polygons must be triangles, including inside packed primitives.
 Problems stop the save with an error on the node; warnings from the
-last save stay on the node until the next one.
+last save stay on the node until the next one. Both are also printed
+to the console, with the node's path, followed by a line saying the
+file was not saved when there was an error.
 
 TIP:
     You can drive the File Name and the metadata fields (Title,

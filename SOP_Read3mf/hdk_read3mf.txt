@@ -9,7 +9,7 @@
 == Overview ==
 
 Read3mf unpacks a 3mf archive and imports its geometry, along with
-color and texture information where present.
+its colors, textures and base materials where present.
 
 WARNING:
     Files written by Save3mf 3.0 or earlier hold Houdini's linear

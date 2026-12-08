@@ -32,7 +32,8 @@
  * The Read3mf SOP.  This SOP reads in a geometry from the filesystem in the 3mf format.
  * We try to adhere to The 3mf Core Specification and most of the 3mf Materials
  * Specification: https://github.com/3mfconsortium
- * Level sets of the 3mf Volumetric Extension come in as Houdini volumes:
+ * Level sets, volumetric color, properties and material mixtures of the 3mf Volumetric Extension come in as
+ * Houdini volumes:
  * https://github.com/3MFConsortium/spec_volumetric
  */
 
@@ -193,7 +194,7 @@ static PRM_Name names[] = {
     // Listed last so the indices above don't shift. The order in the parameter pane is set by myTemplateList.
     PRM_Name("convertSRGB", "Convert sRGB"), // 3mf colors are sRGB, Houdini's Cd is linear
     PRM_Name("packInstances", "Read Instances as Packed Primitives"), // Build items and components as packed primitives
-    PRM_Name("maxVoxels", "Maximum Voxels (Millions)"), // Largest volume (level set or color) to make
+    PRM_Name("maxVoxels", "Maximum Voxels (Millions)"), // Largest volume (level set, color, property, material) to make
 };
 
 // SOP parameter defaults
@@ -222,7 +223,7 @@ SOP_Read3mf::myTemplateList[] = {
     PRM_Template(PRM_TOGGLE,    1, &names[2], &geo, 0, 0, 0, 0, 1, "Only read in geometry -- no color or texture."),
     PRM_Template(PRM_TOGGLE,    1, &names[3], &overrideIt, 0, 0, 0, 0, 1, "Use one shader for many textures."),
     PRM_Template(PRM_TOGGLE,    1, &names[9], &convertit, 0, 0, 0, 0, 1, "Convert the sRGB colors in the 3mf file to Houdini's linear Cd. Takes effect the next time Read is pressed."),
-    PRM_Template(PRM_INT,       1, &names[11], &maxvoxelsn, 0, &maxVoxelsRange, 0, 0, 1, "The most voxels, in millions, that Read3mf makes for one volume: a level set, or each of a color's three volumes. Each million voxels takes about 4 MB per volume, so a color (three volumes) at 134 million takes about 1.6 GB. A level set that needs more stops the read with an error; raise this if your computer has the memory. A color that needs more is read with larger voxels so it fits, with a warning. 134 (the default) is about 512 x 512 x 512. Takes effect the next time Read is pressed."),
+    PRM_Template(PRM_INT,       1, &names[11], &maxvoxelsn, 0, &maxVoxelsRange, 0, 0, 1, "The most voxels, in millions, that Read3mf makes for one volume: a level set, each of a color's three volumes, or the volume of a property or material. Each million voxels takes about 4 MB per volume, so a color (three volumes) at 134 million takes about 1.6 GB. A level set that needs more stops the read with an error; raise this if your computer has the memory. A color, property or material that needs more is read with larger voxels so it fits, with a warning. 134 (the default) is about 512 x 512 x 512. Takes effect the next time Read is pressed."),
     PRM_Template(PRM_Type(PRM_TOGGLE) | PRM_TYPE_INVISIBLE,    1, &names[4], &debugit, 0, 0, 0, 0, 1, "Print debug information."),
     PRM_Template(PRM_TOGGLE,    1, &names[5], &timeit, 0, 0, 0, 0, 1, "Report the time it took to read in the model."),
     PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf input file."),
@@ -572,8 +573,8 @@ oldSaveWarningText(const std::string &application) {
 //              say so on their own).
 //   Production: its UUIDs are harmless to ignore, and a p:path to another model file stops the import with
 //              its own error.
-//   Volumetric: level sets whose function is a functionfromimage3d (the part consumers MUST support). Volume
-//              data (color, composite, properties) and other kinds of function are warned about on their own.
+//   Volumetric: level sets and volume data (color, composite, properties) whose functions are functionfromimage3d.
+//              Other kinds of function (the Implicit Extension's) are warned about on their own.
 //
 static const char* const SUPPORTED_EXTENSION_NAMESPACES[] = {
     "http://schemas.microsoft.com/3dmanufacturing/material/2015/02",
