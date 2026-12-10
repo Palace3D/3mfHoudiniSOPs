@@ -3605,6 +3605,22 @@ SOP_Save3mf::writeFieldVolume(const GU_Detail* gdp, FieldPart& part) {
 
 
 //
+// Whether a shader is one Read3mf made to preview the layers attributes: Read3mf marks the material network it puts
+// its shaders in with the user data palace3d_preview (as hou.Node.setUserData() would).
+//
+static bool
+isReadPreview(const OP_Node* shaderNode) {
+    for (const OP_Node* node = shaderNode; node != nullptr; node = node->getParent()) {
+        UT_StringHolder value;
+        if (node->getUserData(UT_StringHolder("palace3d_preview"), value)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+//
 // Add a texture file to the package: an <m:texture2d> (in textureOutput), under a name of its own in /3D/Texture/
 // (files with the same name from different folders get a number added), and the file itself, which doOutput()
 // copies in. textureId is its resource id. The caller checks first that the file isn't already in (primTextDict).
@@ -3733,10 +3749,13 @@ SOP_Save3mf::saveTextures(const GU_Detail* gdp) {
         if (layers_h.isValid()) {
             const UT_StringHolder& layers = layers_h.get(offset);
             if (layers.isstring() && layers.toStdString().find_first_not_of(" \t\n\r") != std::string::npos) {
-                if (overShader == 0) {
-                    firstOverShader = primNum;
+                // A shader Read3mf made only shows the layers, so it's no reason to warn; one of your own is
+                if (!isReadPreview(shaderNode)) {
+                    if (overShader == 0) {
+                        firstOverShader = primNum;
+                    }
+                    ++overShader;
                 }
-                ++overShader;
                 this->primTexts.push_back(-1);
                 continue;
             }

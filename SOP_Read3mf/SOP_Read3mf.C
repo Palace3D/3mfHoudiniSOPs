@@ -1294,6 +1294,9 @@ SOP_Read3mf::clearData() {
     this->colorDict.clear();
     this->basematDict.clear();
     this->baseAttrGdp = nullptr;
+    this->layerAttrGdp = nullptr;
+    this->layers_h.clear();
+    this->layerAttrs.clear();
     this->baseName_h.clear();
     this->baseColor_h.clear();
     this->texture2dgroupDict.clear();
@@ -1762,7 +1765,11 @@ SOP_Read3mf::matnetSetup() {
     script += "subnet.setPosition(readNode.position() + hou.Vector2(2, 0))\n";
 
     // Find or create the material network
-    script += "matnetStr = (subnet.node('3mf_materials') or subnet.createNode('matnet', '3mf_materials')).path()\n";
+    script += "matnet = subnet.node('3mf_materials') or subnet.createNode('matnet', '3mf_materials')\n";
+    // Marks the shaders Read3mf makes (all of them are in here) as previews of the layers attributes, so Save3mf
+    // knows a triangle's shader is no reason to warn that its layers win (Save3mf: isReadPreview())
+    script += "matnet.setUserData('palace3d_preview', '1')\n";
+    script += "matnetStr = matnet.path()\n";
     script += "hou.hscript('glcache -m 5000')\n";
 
     LOG_DEBUG(this->debug, "We now have script of \n" << script);
@@ -4341,60 +4348,63 @@ SOP_Read3mf::getTexCoord(tinyxml2::XMLElement* element, float &u, float &v) {
 
 
 //
-// While we set up space for attribute handles per multiproperty layer in handleMultiproperties(),
-// we didn't have geometry yet, so we couldn't bind attributes to them. We do that here.
+// The layers attribute of objGdp, the detail whose triangles are being read, bound once per detail: a new mesh starts
+// a new set of layer<k>_* attributes (layerAttrsFor()).
 //
-SOP_Read3mf::ErrorCode
-SOP_Read3mf::bindAttrHandles(GU_Detail* objGdp) {
-    LOG_DEBUG(this->debug, "Entering bindAttrHandles");
-    for (auto& [groupID, multiData] : multiDict) {
-        LOG_DEBUG(this->debug, "Got multidict group" << groupID);
-        // Cycle through the layers in this multiproperties group
-        for (size_t i = 0; i < multiData.multiPids.size(); ++i) {
-            UT_String attrColorName;
-            UT_String attrAlphaName;
-            attrColorName.sprintf("Cd_%d_%d", groupID, i);
-            attrAlphaName.sprintf("alpha_%d_%d", groupID, i);
+void
+SOP_Read3mf::bindLayerAttrs(GU_Detail* objGdp) {
+    if (this->layerAttrGdp == objGdp) {
+        return;
+    }
+    this->layerAttrs.clear();
+    this->layers_h.bind(objGdp->addStringTuple(GA_ATTRIB_PRIMITIVE, "layers", 1));
+    this->layerAttrGdp = objGdp;
+}
 
-            GA_Attribute* cAttr = objGdp->addFloatTuple(GA_ATTRIB_VERTEX, attrColorName, 3);
-            if (!cAttr) {
-                std::cerr << "Error: couldn't create color attribute" << std::endl;
-                return ErrorCode::OTHER;
-            }
-            cAttr->setTypeInfo(GA_TYPE_COLOR);
-            multiData.attrHandles[i].Cd_h.bind(cAttr);
-            
-            GA_Attribute* aAttr = objGdp->addFloatTuple(GA_ATTRIB_VERTEX, attrAlphaName, 1);
-            if (!aAttr) {
-                std::cerr << "Error: couldn't create alpha attribute" << std::endl;
-                return ErrorCode::OTHER;
-            }
-            multiData.attrHandles[i].alpha_h.bind(aAttr);
-            LOG_DEBUG(this->debug, "Bound the handles for " << attrColorName << " and " << attrAlphaName);
 
-            UT_String attrUVName;
-            attrUVName.sprintf("uv_%d_%d", groupID, i);
-            GA_Attribute* uvAttr = objGdp->addFloatTuple(GA_ATTRIB_VERTEX, attrUVName, 2);
-            if (!uvAttr) {
-                std::cerr << "Error: couldn't create uv attribute" << std::endl;
-                return ErrorCode::OTHER;
-            }
-            uvAttr->setTypeInfo(GA_TYPE_TEXTURE_COORD);
-            multiData.attrHandles[i].UV_h.bind(uvAttr);
-            LOG_DEBUG(this->debug, "Bound the handle for " << attrUVName);
-
-            UT_String attrTextureName;
-            attrTextureName.sprintf("basecolor_texture_%d_%d", groupID, i);
-            GA_Attribute* textureAttr = objGdp->addStringTuple(GA_ATTRIB_PRIMITIVE, attrTextureName, 1);
-            multiData.attrHandles[i].texture_h.bind(textureAttr);
-            LOG_DEBUG(this->debug, "Bound the handle for " << attrTextureName);
-
-            LOG_DEBUG(this->debug, "For layer " << i << " we have " << multiData.attrHandles[i]);
+//
+// Layer k's attributes on the detail bindLayerAttrs() bound, made the first time a triangle needs them: for a color
+// layer layer<k>_Cd and layer<k>_alpha, for a texture layer layer<k>_uv and layer<k>_texture. (Layer k can be a color
+// in one multiproperties group and a texture in another, so it can have all four.) nullptr if they can't be made.
+//
+SOP_Read3mf::LayerAttrs*
+SOP_Read3mf::layerAttrsFor(int k, MultiType kind) {
+    GU_Detail* objGdp = this->layerAttrGdp;
+    if (objGdp == nullptr || k < 0) {
+        return nullptr;
+    }
+    if (static_cast<size_t>(k) >= this->layerAttrs.size()) {
+        this->layerAttrs.resize(k + 1);
+    }
+    LayerAttrs& attrs = this->layerAttrs[k];
+    const std::string prefix = "layer" + std::to_string(k) + "_";
+    if (kind == MultiType::COLOR && !attrs.Cd_h.isValid()) {
+        GA_Attribute* color = objGdp->addFloatTuple(GA_ATTRIB_VERTEX, UT_StringHolder(prefix + "Cd"), 3,
+                                                    GA_Defaults(1.0));
+        if (color == nullptr) {
+            return nullptr;
+        }
+        color->setTypeInfo(GA_TYPE_COLOR);
+        attrs.Cd_h.bind(color);
+        attrs.alpha_h.bind(objGdp->addFloatTuple(GA_ATTRIB_VERTEX, UT_StringHolder(prefix + "alpha"), 1,
+                                                 GA_Defaults(1.0)));
+        if (!attrs.Cd_h.isValid() || !attrs.alpha_h.isValid()) {
+            return nullptr;
         }
     }
-
-    LOG_DEBUG(this->debug, "Exiting bindAttrHandles");
-    return ErrorCode::SUCCESS;
+    if (kind == MultiType::TEXTURE && !attrs.uv_h.isValid()) {
+        GA_Attribute* uv = objGdp->addFloatTuple(GA_ATTRIB_VERTEX, UT_StringHolder(prefix + "uv"), 2, GA_Defaults(0.0));
+        if (uv == nullptr) {
+            return nullptr;
+        }
+        uv->setTypeInfo(GA_TYPE_TEXTURE_COORD);
+        attrs.uv_h.bind(uv);
+        attrs.texture_h.bind(objGdp->addStringTuple(GA_ATTRIB_PRIMITIVE, UT_StringHolder(prefix + "texture"), 1));
+        if (!attrs.uv_h.isValid() || !attrs.texture_h.isValid()) {
+            return nullptr;
+        }
+    }
+    return &attrs;
 }
 
 
@@ -4525,12 +4535,17 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
     bool first = true; // If we're doing the first layer, there are no accumulated shaders
     std::vector<UT_StringHolder> shaderList; // full path to each layer's shader node
     std::vector<MultiType> multiTypes; // The layer type
-    std::vector<AttrQuad> attrHandles; // space for the attr handles htat we bind to the layer later in bindAattrHandles()
     int numColorLayers = 0; // The spec only allows one color layer in the stack
     // The spec only allows one material layer in the stack, but it also has to be the 1st layer, so we catch that there
     LOG_DEBUG(this->debug, "There are " << layersList.size() << " layers.");
     //shaderList.reserve(layersList.size());
     OP_Node* lastShaderNode; // This is the one we'll use for the display -- it's the last shader in the stack
+    // The stack as attributes (handleTriangle()): a base material first is base_material, not one of the layers, so
+    // layer k is layer k + baseLayers of the group. The shaders read those attributes, so a triangle's own values
+    // show through its group's network.
+    const int baseLayers = (this->basematDict.find(layersList[0]) != this->basematDict.end()) ? 1 : 0;
+    std::string layersText;
+    std::vector<UT_StringHolder> layerTextures;
     for (size_t i = 0; i < layersList.size(); ++i) { // cycle through the layers
         LOG_DEBUG(this->debug, "Cycle " << i);
         int layer = layersList[i]; // current layer
@@ -4557,7 +4572,12 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
         //fullShaderPath.harden(); // This didn't actually take care of the garbage memory problem, now using Holder instead
         LOG_DEBUG(this->debug, "Got shader path " << fullShaderPath);
         shaderList.push_back(UT_StringHolder(fullShaderPath));
-        attrHandles.emplace_back();
+        layerTextures.emplace_back();
+        const int k = static_cast<int>(i) - baseLayers; // the layer's number in the layers attribute
+        auto addKind = [&](const char* kind) {
+            layersText += (layersText.empty() ? "" : " ");
+            layersText += kind;
+        };
 
         if (itc != colorDict.end()) { // Is this a color layer?
             // It's a color node, so create the bind nodes for setting color and alpha attributes
@@ -4576,8 +4596,9 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
 
             UT_String attrColorName;
             UT_String attrAlphaName;
-            attrColorName.sprintf("Cd_%d_%d", id, i);
-            attrAlphaName.sprintf("alpha_%d_%d", id, i);
+            attrColorName.sprintf("layer%d_Cd", k);
+            attrAlphaName.sprintf("layer%d_alpha", k);
+            addKind("color");
             
             VOP_Node* bindNodeColor = (VOP_Node*)matnetNet->createNode("bind", bindNameColor);
             if (!bindNodeColor) {
@@ -4622,91 +4643,57 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
             }           
             LOG_DEBUG(this->debug, "Layer " << layer << " is a basematerial");
             multiTypes.push_back(MultiType::BASE);
-            // Create a color bind VOP
+            // Its color is the triangle's material's display color, which base_displaycolor holds (from the
+            // triangle's own index into this layer: setBaseMaterialAttrs()). It's the first layer, so opaque.
             UT_String bindNameColor;
-            UT_String bindNameAlpha;
             bindNameColor.sprintf("color_layer_%d_%d", id, i);
-            bindNameAlpha.sprintf("alpha_layer_%d_%d", id, i);
-
-            UT_String attrColorName;
-            UT_String attrAlphaName;
-            attrColorName.sprintf("Cd_%d_%d", id, i);
-            attrAlphaName.sprintf("alpha_%d_%d", id, i);
-            
             VOP_Node* bindNodeColor = (VOP_Node*)matnetNet->createNode("bind", bindNameColor);
             if (!bindNodeColor) {
                 std::cerr << "Error: could not create bind VOP" << std::endl;
                 return ErrorCode::OTHER;
             }
-            LOG_DEBUG(this->debug, "Created color bind node");
-
-            VOP_Node* bindNodeAlpha = (VOP_Node*)matnetNet->createNode("bind", bindNameAlpha);
-            if (!bindNodeAlpha) {
-                std::cerr << "Error: could not create bind VOP" << std::endl;
-                return ErrorCode::OTHER;
-            }
-            LOG_DEBUG(this->debug, "Created alpha bind node.");
-          
-            // Set the attribute name string
-            bindNodeColor->setString(attrColorName, CH_STRING_LITERAL, "parmname", 0, 0.0f);
-            // Pick type of attribute (20 would be color with alpha, but I'm separating them)
-            bindNodeColor->setInt("parmtype", 0, 0.0f, 19);
-
-            bindNodeAlpha->setString(attrAlphaName, CH_STRING_LITERAL, "parmname", 0, 0.0f);
-            bindNodeAlpha->setInt("parmtype", 0, 0.0f, 0); // index 0 for float parameter type
-
-            // Connect the Bind VOP output (0) to the Shader's basecolor input
+            bindNodeColor->setString(UT_String("base_displaycolor"), CH_STRING_LITERAL, "parmname", 0, 0.0f);
+            bindNodeColor->setInt("parmtype", 0, 0.0f, 19); // color
             int baseColorIdx = shaderNode->getInputFromName("basecolor");
             if (baseColorIdx >= 0) {
                 shaderNode->setInput(baseColorIdx, bindNodeColor, 0);
-            }
-            // Connect the Bind VOP output (0) to the Shader's opac input (alpha)
-            int alphaIdx = shaderNode->getInputFromName("opac");
-            LOG_DEBUG(this->debug, "got alphaIdx as " << alphaIdx);
-            if (alphaIdx >= 0) {
-                shaderNode->setInput(alphaIdx, bindNodeAlpha, 0);
             }
             LOG_DEBUG(this->debug, "finished base layer");
         } else if (itt != texture2dgroupDict.end()) { // Is this a texture layer?
             LOG_DEBUG(this->debug, "Layer " << layer << " is a texture");
             multiTypes.push_back(MultiType::TEXTURE);
+            addKind("texture");
             shaderNode->setFloat("basecolor", 0, 0.0, 1.0f);
             shaderNode->setFloat("basecolor", 1, 0.0, 1.0f);
             shaderNode->setFloat("basecolor", 2, 0.0, 1.0f);
             shaderNode->setInt("basecolor_useTexture", 0, 0, 1);
 
-            UT_String bindTextureName;
-            bindTextureName.sprintf("multi_texture_layer_%d_%d", id, i);
-            UT_String attrTextureName;
-            attrTextureName.sprintf("basecolor_texture_%d_%d", id, i);
-            VOP_Node* bindTextureNode = (VOP_Node*)matnetNet->createNode("bind", bindTextureName);
-            if (!bindTextureNode) {
-                std::cerr << "Error: could not create bind VOP" << std::endl;
-                return ErrorCode::OTHER;
+            // The layer's image: one per texture2dgroup, so one for this layer of the group. layer<k>_texture names
+            // it as the file has it (or the copy Read3mf made for clamp or none tiling, which the uvs were adjusted
+            // to), with its alpha: whether that alpha matters is for whoever reads it to decide (3mf Materials
+            // Extension: it's opaque except on a layer after the first). Above the first layer, tilestyle "none" is
+            // transparent outside the image, so that copy. The shader is only a preview: as the first layer, the
+            // texture must look opaque, so it gets an opaque copy.
+            const TextureGroupData& textureGroup = itt->second;
+            const UT_StringHolder dataPath = (!first && textureGroup.noneTexturePath.isstring())
+                ? textureGroup.noneTexturePath : textureGroup.texturePath;
+            std::string shaderTexture = dataPath.toStdString();
+            if (first) {
+                if (makeOpaqueTexture(layer, textureGroup.texturePath.toStdString(), shaderTexture)
+                    != ErrorCode::SUCCESS) {
+                    std::cerr << "Error: Unable to make an opaque copy of a multiproperties texture" << std::endl;
+                    return ErrorCode::OTHER;
+                }
             }
-            LOG_DEBUG(this->debug, "Created multi texture bind node");
-            // Set the attribute name string
-            bindTextureNode->setString(attrTextureName, CH_STRING_LITERAL, "parmname", 0, 0.0f);
-            // Pick type of attribute. Here I pick an image string
-            bindTextureNode->setInt("parmtype", 0, 0.0f, 17); // Menu entry 17 for image name string XXX use 15 (string) 16 (file)?
-            // Connect the Bind VOP output (0) to the Shader's basecolor_texture input
-            int textureIdx = shaderNode->getInputFromName("basecolor_texture");
-            if (textureIdx >= 0) {
-                shaderNode->setInput(textureIdx, bindTextureNode, 0);
-            }
-
-            //LOG_DEBUG(this->debug, "About to set texture to texture2dgroup of " << layer <<
-            //    " which is " << this->texture2dgroupDict[layer].texturePath.buffer());
-            //shaderNode->setString("basecolor_texture", 0, 0.0, this->texture2dgroupDict[layer].texturePath.buffer());
-            // Arguments: (Parameter Name, Index, Time, Value)
-            //shaderNode->getParm("basecolor_texture").setValue(0.0, this->texture2dgroupDict[layer].texturePath.buffer(), 
-            //    CH_STRING_LITERAL);
+            layerTextures.back() = dataPath;
+            shaderNode->setString(UT_String(UT_String::ALWAYS_DEEP, shaderTexture.c_str()), CH_STRING_LITERAL,
+                                  "basecolor_texture", 0, 0.0f);
 
             // create a uv bind VOP
             UT_String bindName;
             bindName.sprintf("uv_layer_%d_%d", id, i);
             UT_String attrName;
-            attrName.sprintf("uv_%d_%d", id, i);
+            attrName.sprintf("layer%d_uv", k);
             VOP_Node* bindNode = (VOP_Node*)matnetNet->createNode("bind", bindName);
             if (!bindNode) {
                 std::cerr << "Error: could not create bind VOP" << std::endl;
@@ -4725,7 +4712,7 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
 
             // On a layer after the first, the texture's own alpha is how much this layer covers the ones
             // beneath. The principled shader doesn't expose the alpha it samples, so sample it again in an
-            // Inline Code VOP, from the same texture path and uv binds, and use that to drive the layermix.
+            // Inline Code VOP, from the same image and the uv bind, and use that to drive the layermix.
             if (!first) {
                 UT_String alphaTexName;
                 alphaTexName.sprintf("alpha_texture_layer_%d_%d", id, i);
@@ -4734,17 +4721,25 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
                     std::cerr << "Warning: could not create the Inline Code VOP for the alpha of multiproperties layer "
                               << i << " of group " << id << "; that layer will be blended as fully opaque." << std::endl;
                 } else {
-                    // The inline VOP's inputs take their names from the bind outputs wired into them, which are
-                    // the attribute names.
-                    alphaTexNode->setInput(0, bindTextureNode, 0);
-                    alphaTexNode->setInput(1, bindNode, 0);
+                    // The inline VOP's input takes its name from the bind output wired into it, the attribute name.
+                    alphaTexNode->setInput(0, bindNode, 0);
+                    // The image's path as a VEX string: forward slashes, quotes escaped
+                    std::string vexPath;
+                    for (char c : shaderTexture) {
+                        if (c == '\\') {
+                            vexPath += '/';
+                        } else if (c == '"') {
+                            vexPath += "\\\"";
+                        } else {
+                            vexPath += c;
+                        }
+                    }
                     // VEX texture() uses Houdini's (and 3mf's) uv convention, v = 0 at the bottom, so no flip here.
                     // Houdini pastes every inline VOP's code into the same shader function, so the local variable
                     // gets a name unique to this group and layer; otherwise two texture layers collide.
                     UT_String alphaCode;
-                    alphaCode.sprintf("vector4 texclr_%d_%d = texture($%s, $%s.x, $%s.y);\n$alpha = texclr_%d_%d.w;",
-                                      id, (int)i, attrTextureName.buffer(), attrName.buffer(), attrName.buffer(),
-                                      id, (int)i);
+                    alphaCode.sprintf("vector4 texclr_%d_%d = texture(\"%s\", $%s.x, $%s.y);\n$alpha = texclr_%d_%d.w;",
+                                      id, (int)i, vexPath.c_str(), attrName.buffer(), attrName.buffer(), id, (int)i);
                     // CH_STRING_LITERAL, so the $ names are kept as written and not expanded as variables.
                     alphaTexNode->setString(alphaCode, CH_STRING_LITERAL, "code", 0, 0.0f);
                     alphaTexNode->setString(UT_String("alpha"), CH_STRING_LITERAL, "outname1", 0, 0.0f);
@@ -4838,7 +4833,9 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
     multiDict[id].multiTypes = multiTypes;
     multiDict[id].multiPids = layersList;
     multiDict[id].multiShaders = shaderList;
-    multiDict[id].attrHandles = attrHandles;                  
+    multiDict[id].baseLayers = baseLayers;
+    multiDict[id].layersText = layersText;
+    multiDict[id].layerTextures = layerTextures;
     multiDict[id].lastShader = lastShaderNode->getFullPath();
     
     LOG_DEBUG(this->debug, "Last shader name is " << multiDict[id].lastShader);
@@ -5294,9 +5291,10 @@ SOP_Read3mf::handleObject(XMLElement* element) {
             GU_Detail* new_gdp = new GU_Detail();
             objectDict[id]->objGdpHandle.allocateAndSet(new_gdp, true);
             GU_Detail* objGdp = objectDict[id]->objGdpHandle.gdpNC();
-            // A new detail can have the address of one freed earlier, so the base material attributes are
-            // looked up afresh for it
+            // A new detail can have the address of one freed earlier, so the base material and layer attributes
+            // are looked up afresh for it
             this->baseAttrGdp = nullptr;
+            this->layerAttrGdp = nullptr;
 
             LOG_DEBUG(false, "Added objGdp for object id " << id);
 
@@ -5310,13 +5308,6 @@ SOP_Read3mf::handleObject(XMLElement* element) {
             }
 
 
-            // Now that we have the right geometry, we can add the attribute handles to it for our multiproperties
-            if (bindAttrHandles(objGdp) != ErrorCode::SUCCESS) {
-                std::cerr << "Error: unable to create attributes for multiproperty layers" << std::endl;
-                this->addError(SOP_MESSAGE, "Error: Unable to create attributes for multiproperty layers.");
-                return ErrorCode::OTHER;
-            }
-            
             int numVertices = 0;
             int numTriangles = 0;
             if (handleMesh(descendant, numVertices, numTriangles, id) != ErrorCode::SUCCESS) {
@@ -5971,7 +5962,6 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
     }
     int pid = -1; // The pid on the triangle in the 3mf file, if it has one
     int groupID;  // The colorgroup, texture2dgroup, etc. the triangle uses: its pid, or else its object's default
-    bool opaque;  // First layers of multiproperties must be opaque
 
     const ObjectData* object = this->objectDict[objID];
     if (element->QueryIntAttribute("pid", &pid) != tinyxml2::XML_SUCCESS) {
@@ -6098,7 +6088,6 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
         const std::vector<int>& multiPids = multiData->multiPids;
         const std::vector<MultiType>& multiTypes = multiData->multiTypes;
         const std::vector<std::vector<int>>& multiPindices = multiData->multiPindices;
-        std::vector<AttrQuad>& attrHandles = multiData->attrHandles;
 
         // Each corner's pindex picks an entry (an <m:multi>) of the group
         const int entries = static_cast<int>(multiPindices.size());
@@ -6112,53 +6101,49 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
             return ErrorCode::BAD_3MF;
         }
 
+        // The stack as attributes, which hold the file's content (the group's shaders only show it): layers names
+        // the kinds of the layers above any base material, bottom to top, and for layer k, layer<k>_Cd and
+        // layer<k>_alpha give a color layer's color and alpha, layer<k>_uv and layer<k>_texture a texture layer's
+        // uvs and image. A base material first is in base_material and base_displaycolor (setBaseMaterialAttrs(),
+        // above). Save3mf writes the stack back from these.
+        this->bindLayerAttrs(objGdp);
+        if (!this->layers_h.isValid()) {
+            std::cerr << "Error: The layers attribute couldn't be made for object id " << objID << std::endl;
+            return ErrorCode::OTHER;
+        }
+        this->layers_h.set(primOff, multiData->layersText);
+
         for (size_t i = 0; i < multiPids.size(); ++i) {
             LOG_DEBUG(this->debug, "Multi cycle " << i);
-            opaque = (i == 0); // First layers must be opaque
+            const int k = static_cast<int>(i) - multiData->baseLayers;
+            // This layer's index at each corner: into its colorgroup, or into its texture2dgroup's coordinates
+            const int c1 = multiPindices[p1][i];
+            const int c2 = multiPindices[p2][i];
+            const int c3 = multiPindices[p3][i];
             if (multiTypes[i] == MultiType::COLOR) {
-                if (!attrHandles[i].Cd_h.isValid()) {
-                    std::cerr << "Error: The multiproperty color attribute handle is not valid" << std::endl;
+                LayerAttrs* attrs = this->layerAttrsFor(k, MultiType::COLOR);
+                if (attrs == nullptr) {
+                    std::cerr << "Error: The color attributes of layer " << k << " couldn't be made" << std::endl;
                     return ErrorCode::OTHER;
                 }
-                if (!attrHandles[i].alpha_h.isValid()) {
-                   std::cerr << "Error: The multiproperty alpha attribute handle is not valid" << std::endl;
-                   return ErrorCode::OTHER;
+                auto itc = this->colorDict.find(multiPids[i]);
+                if (itc == this->colorDict.end()) {
+                    std::cerr << "Error: A multiproperty color layer's colorgroup is missing" << std::endl;
+                    return ErrorCode::OTHER;
                 }
-                // Our p values here are for the indices into the multiproperty array. But to set the colors
-                // we need the indices in the colorArray.
-                int c1 = multiPindices[p1][i];
-                int c2 = multiPindices[p2][i];
-                int c3 = multiPindices[p3][i];
-
-                colorArray = &(this->colorDict[multiPids[i]]);
-                if (setColorAttrs(objGdp, groupID, defaultColor, colorArray, opaque, useBase, basematArray, poly, c1, c2, c3,
-                    attrHandles[i].Cd_h, attrHandles[i].alpha_h) != ErrorCode::SUCCESS) {
+                // The colors as the file has them, alpha included (a first layer's alpha is ignored when blending,
+                // but it's still the file's value)
+                if (setColorAttrs(objGdp, groupID, defaultColor, &itc->second, false, false, nullptr, poly, c1, c2, c3,
+                    attrs->Cd_h, attrs->alpha_h) != ErrorCode::SUCCESS) {
                     std::cerr << "Error: Unable to set multi color attributes on triangle " << " for object id " << objID << std::endl;
                     return ErrorCode::OTHER;
                 }
-                LOG_DEBUG(this->debug, "color cycle");
             } else if (multiTypes[i] == MultiType::BASE) {
-                if (!attrHandles[i].Cd_h.isValid()) {
-                    std::cerr << "Error: The multiproperty basematerial attribute handle is not valid" << std::endl;
-                    return ErrorCode::OTHER;
-                }
-                if (!attrHandles[i].alpha_h.isValid()) {
-                   std::cerr << "Error: The multiproperty alpha attribute handle is not valid" << std::endl;
-                   return ErrorCode::OTHER;
-                }
-                // The basemat array for the ith layer. We know it's valid since we would already have had to process
-                // the basematerial groups.
-                basematArray = &(this->basematDict[multiPids[i]]);
-                if (setColorAttrs(objGdp, groupID, defaultColor, colorArray, true, useBase, basematArray, poly, p1, p2, p3,
-                    attrHandles[i].Cd_h, attrHandles[i].alpha_h) != ErrorCode::SUCCESS) {
-                    std::cerr << "Error: Unable to set multi base color attributes on triangle " << " for object id " << objID << std::endl;
-                    return ErrorCode::OTHER;
-                }
-                LOG_DEBUG(this->debug, "base cycle");
+                // The base material: base_material and base_displaycolor, already set. Its shader reads the latter.
             } else if (multiTypes[i] == MultiType::TEXTURE) {
-
-                if (!attrHandles[i].UV_h.isValid()) {
-                    std::cerr << "Error: The multiproperty uv attribute handle is not valid" << std::endl;
+                LayerAttrs* attrs = this->layerAttrsFor(k, MultiType::TEXTURE);
+                if (attrs == nullptr) {
+                    std::cerr << "Error: The texture attributes of layer " << k << " couldn't be made" << std::endl;
                     return ErrorCode::OTHER;
                 }
                 auto itLayer = this->texture2dgroupDict.find(multiPids[i]);
@@ -6166,52 +6151,12 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
                     std::cerr << "Error: A multiproperty texture layer's texture group is missing" << std::endl;
                     return ErrorCode::OTHER;
                 }
-                const TextureGroupData& layerTexture = itLayer->second;
-                coordArray = &layerTexture.coords;   // An array of coordinates for a texture
-                LOG_DEBUG(this->debug, "For layer " << i << " got coordArray " << *(coordArray));
-                GA_RWHandleS texture_h = attrHandles[i].texture_h;
-                // texture_h sanity checks
-                if (!texture_h.isValid()) {
-                    std::cerr << "texture attribute handle is no longer valid" << std::endl;
-                    return ErrorCode::OTHER;
-                }
-                // Check if the handle is still 'connected' to this specific gdp -- maybe can get rid of this XXXX
-                if (&texture_h.getAttribute()->getIndexMap().getDetail() != objGdp) {
-                    std::cerr << "Error: Handle belongs to a different detail!" << std::endl;
-                    return ErrorCode::OTHER;
-                }
-
-                int t1 = multiPindices[p1][i];
-                int t2 = multiPindices[p2][i];
-                int t3 = multiPindices[p3][i];
-                if (setTextureAttrs(objGdp, groupID, coordArray, poly, t1, t2, t3, attrHandles[i].UV_h) != ErrorCode::SUCCESS) {
+                if (setTextureAttrs(objGdp, groupID, &itLayer->second.coords, poly, c1, c2, c3, attrs->uv_h)
+                    != ErrorCode::SUCCESS) {
                     std::cerr << "Error: Unable to set multi texture attributes on triangle " << " for object id " << objID << std::endl;
                     return ErrorCode::OTHER;
                 }
-                LOG_DEBUG(this->debug, "Back from setTextureAttrs in multi section");
-                // The texture this layer uses. Above the first layer, tilestyle "none" is transparent outside the
-                // image, so use that copy.
-                const UT_StringHolder& multiTexturePath = (i > 0 && layerTexture.noneTexturePath.isstring())
-                    ? layerTexture.noneTexturePath : layerTexture.texturePath;
-
-                if (opaque) {
-                    std::string opaqueTexturePath;
-                    // The opaque copy is cached per texture group, so key it by this layer's texture group
-                    // (multiPids[i]), not the triangle's pid.
-                    if (makeOpaqueTexture(multiPids[i], multiTexturePath.toStdString(), opaqueTexturePath)
-                        != ErrorCode::SUCCESS) {
-                        std::cerr << "Error: Unable to make opaque texture" << std::endl;
-                        return ErrorCode::OTHER;
-                    }
-                    LOG_DEBUG(this->debug, "Got back opaque path " << opaqueTexturePath);
-                    multiData->opaqueTexturePath = opaqueTexturePath;
-                    texture_h.set(primOff, opaqueTexturePath);
-                } else {
-                    LOG_DEBUG(this->debug, "Not using opaque texture");
-                    texture_h.set(primOff, multiTexturePath);
-                }
-
-                LOG_DEBUG(this->debug, "texture cycle");
+                attrs->texture_h.set(primOff, multiData->layerTextures[i]);
             } else {
                 std::string msg = unsupportedLayerMessage(this->compositeIds, groupID, multiPids[i]);
                 std::cerr << "Error: " << msg << std::endl;
@@ -6266,6 +6211,23 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
         std::cerr << "Error: Unable to set multi texture attributes on triangle " << " for object id " << objID << std::endl;
         return ErrorCode::OTHER;
     }
+
+    // The texture as attributes too, which hold the file's content (the shader and uv are only for viewing it): a
+    // stack of one texture layer, with the image as the file has it (or the copy Read3mf made for clamp or none
+    // tiling, which the uvs were adjusted to), not the opaque copy the shader shows. As a single property its alpha
+    // is ignored (3mf Materials Extension), by whoever reads it. Save3mf writes the texture back from these.
+    this->bindLayerAttrs(objGdp);
+    LayerAttrs* textureAttrs = this->layerAttrsFor(0, MultiType::TEXTURE);
+    if (!this->layers_h.isValid() || textureAttrs == nullptr) {
+        std::cerr << "Error: The texture's layer attributes couldn't be made for object id " << objID << std::endl;
+        return ErrorCode::OTHER;
+    }
+    this->layers_h.set(primOff, UT_StringHolder("texture"));
+    if (setTextureAttrs(objGdp, groupID, coordArray, poly, p1, p2, p3, textureAttrs->uv_h) != ErrorCode::SUCCESS) {
+        std::cerr << "Error: Unable to set the texture layer's uvs on a triangle of object id " << objID << std::endl;
+        return ErrorCode::OTHER;
+    }
+    textureAttrs->texture_h.set(primOff, textureData->texturePath);
 
     if (this->overrideShader && material_h.isValid() && this->shaderPath.length() > 0) {
         material_h.set(primOff, this->shaderPath);

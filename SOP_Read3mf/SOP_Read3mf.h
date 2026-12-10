@@ -98,25 +98,6 @@ namespace HDK_Sample {
         UNSUPPORTED // resource type we don't parse (e.g. compositematerials)
     };
 
-    // Quadtuple of possible attribute handles we might need per layer
-    struct AttrQuad {
-        GA_RWHandleV3 Cd_h;
-        GA_RWHandleF alpha_h;
-        GA_RWHandleV2 UV_h;
-        GA_RWHandleS texture_h;
-    };
-
-    // Overload of operator << so I can print the attribute handle validity easily
-    inline std::ostream& operator<<(std::ostream& os, const HDK_Sample::AttrQuad& data) {
-        os << "(Cd_h: " << (data.Cd_h.isValid() ? "yes " : "no, ")
-           << "alpha_h: " << (data.alpha_h.isValid() ? "yes " : "no, ")
-           << "UV_h: " << (data.UV_h.isValid() ? "yes " : "no")
-           << "texture_h: " << (data.texture_h.isValid() ? "yes" : "no")
-           << ")";
-        
-        return os;
-    }
-
     // Information for each group of multi-properties
     struct MultiData {
         int id; // resource group id
@@ -124,9 +105,14 @@ namespace HDK_Sample {
         std::vector<MultiType> multiTypes; // list of what type each layer is for (color, base, texture)
         std::vector<std::vector<int>> multiPindices; // pindices into each layer group
         std::vector<UT_StringHolder> multiShaders; // list of shader nodes one per layer
-        std::vector<AttrQuad> attrHandles; // Attribute handles -- we'll need at least one of them per layer
         UT_StringHolder lastShader; // Path to the shader for the last layer -- the one we'll use for the material
-        UT_StringHolder opaqueTexturePath; // If we have to turn alpha to 1 on a texture and rewrite it
+        // The stack as the layers attributes describe it (see handleTriangle()): 1 if the first layer is a base
+        // material (which base_material holds, so it isn't one of the layers), the layers attribute's value (the
+        // kinds of the layers above it, e.g. "color texture"), and for each layer the image file that
+        // layer<k>_texture names (texture layers only; empty for the others)
+        int baseLayers = 0;
+        std::string layersText;
+        std::vector<UT_StringHolder> layerTextures;
     };
 
     // Overload of operator << so I can print maps with MultiData in them
@@ -165,23 +151,13 @@ namespace HDK_Sample {
         }
         os << "]";
 
-        // Print attribute handle validity
-        os << ", Attr Handle Validity: [";
-        for (size_t i = 0; i < data.attrHandles.size(); ++i) {
-            os << data.attrHandles[i];
-        }
-        os << "]";
+        os << ", Layers: \"" << data.layersText << "\"";
 
         // Print multiShaders (UT_String needs .buffer() or .toStdString())
         os << ", Shaders: [";
         for (size_t i = 0; i < data.multiShaders.size(); ++i) {
             os << data.multiShaders[i].buffer() << (i == data.multiShaders.size() - 1 ? "" : ", ");
         }
-        os << "]";
-
-        // Print opaque texture path
-        os << ", Opaque Texture Path: [";
-        os << data.opaqueTexturePath;
         os << "]";
 
         os << ", Last: " << data.lastShader;
@@ -493,6 +469,21 @@ namespace HDK_Sample {
         void                setBaseMaterialAttrs(tinyxml2::XMLElement* element, const int objID, GU_Detail* objGdp,
                                 GA_Offset primOff);
 
+        // The layers and layer<k>_* attributes of the object being read (multiproperties stacks, see handleTriangle()),
+        // each made the first time one of its triangles needs it, and the detail they belong to. k counts the layers
+        // above any base material, from 0.
+        struct LayerAttrs {
+            GA_RWHandleV3   Cd_h;       // layer<k>_Cd: a color layer's color (vertex)
+            GA_RWHandleF    alpha_h;    // layer<k>_alpha: its alpha (vertex)
+            GA_RWHandleV2   uv_h;       // layer<k>_uv: a texture layer's uvs (vertex)
+            GA_RWHandleS    texture_h;  // layer<k>_texture: its image file (primitive)
+        };
+        GU_Detail*              layerAttrGdp = nullptr;
+        GA_RWHandleS            layers_h;
+        std::vector<LayerAttrs> layerAttrs;
+        void                bindLayerAttrs(GU_Detail* objGdp);
+        LayerAttrs*         layerAttrsFor(int k, MultiType kind);
+
         // key: texture2dgroup id (pid on triangles), value: the filename for this group's texture plus the uv coord array
         std::unordered_map<int, TextureGroupData>          texture2dgroupDict;
 
@@ -651,7 +642,6 @@ namespace HDK_Sample {
         SOP_Read3mf::ErrorCode      setTextureAttrs(GU_Detail* objGdp, const int groupID,
             const std::vector<UT_Vector2>* coordArray, GU_PrimPoly *poly,
             const int p1, const int p2, const int p3, GA_RWHandleV2& UV_h);
-        SOP_Read3mf::ErrorCode      bindAttrHandles(GU_Detail* objGdp);
         SOP_Read3mf::ErrorCode      makeOpaqueTexture(exint groupID, std::string texturePath, std::string& newPath);
     };
 } // End HDK_Sample namespace
