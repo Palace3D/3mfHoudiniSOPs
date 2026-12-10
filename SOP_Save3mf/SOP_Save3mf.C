@@ -356,6 +356,18 @@ convertColor(std::array<float, 3> CdFloat, bool encodeSRGB) {
 
 
 //
+// A texture coordinate as written in a <m:texture2dgroup>. Six decimals: a millionth of the image, well under a pixel
+// even for a 16K texture. (Before exporter 4.1 there were three, up to about four pixels off on a 4K texture.)
+//
+static std::string
+texCoordText(const UT_Vector2& uv) {
+    std::stringstream st;
+    st << std::fixed << std::setprecision(6) << "  <m:tex2coord u=\"" << uv[0] << "\" v=\"" << uv[1] << "\"/>\n";
+    return st.str();
+}
+
+
+//
 // Make text safe to put inside an XML attribute value or element: &, <, >, " and ' become entities.
 // Names and metadata can come from anywhere (e.g. mesh_name from another program's file).
 //
@@ -876,8 +888,6 @@ SOP_Save3mf::clearData() {
     this->hasFileTexture = false;
     this->colorType = ColorTypes::NONE;
     this->defaultColorResource = -1;
-    this->defaultColorPos = std::string::npos;
-    this->defaultColorLength = 0;
     this->defaultColorUsed = false;
     this->primTexts.clear();
     this->primTextGroup.clear();
@@ -896,15 +906,24 @@ SOP_Save3mf::clearData() {
     this->fieldParts.clear();
     this->volumeDataIds.clear();
     this->propertyPrefixes.clear();
-    this->colorgroupPos = std::string::npos;
-    this->colorgroupLength = 0;
     this->colorgroupUsed = false;
+    this->materialPos = std::string::npos;
+    this->textureOutput.clear();
+    this->baseColorGroupOutput.clear();
+    this->colorgroupOutput.clear();
+    this->baseMaterialOutput.clear();
+    this->defaultColorOutput.clear();
     this->baseMaterials.clear();
     this->baseGroupId = -1;
     this->primBase.clear();
     this->allPrimsHaveBase = false;
     this->multiGroups.clear();
     this->primMulti.clear();
+    this->primLayers.clear();
+    this->layerColorGroupId = -1;
+    this->layerColorOutput.clear();
+    this->layerTextureOutput.clear();
+    this->multiOutput.clear();
 
     return ErrorCode::SUCCESS;
 }
@@ -1411,6 +1430,9 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
 
     // The beginning of the actual model section in 3mf.
     this->modelOutput.append("<resources>\n");
+    // The textures, colors, base materials and multiproperties go here, but are written into strings of their own
+    // and put in only once the meshes are written, when it's known which of them are used (see below)
+    this->materialPos = this->modelOutput.size();
 
     // We go through the model gathering texture information so that it can be written to
     // the front part of the 3mf file. We check for textures before colors in
@@ -1430,9 +1452,20 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
         return ErrorCode::BAD_GEO;
     }
 
-    // Base materials, and the multiproperties for triangles that have a color as well. They refer to the color
-    // groups, so they come after them.
+    // Layers from the layers attributes: their colorgroup and texture2dgroups, and each triangle's stack
+    if ((myError = this->saveLayers(geo)) != SOP_Save3mf::ErrorCode::SUCCESS) {
+        if (this->lastSaveErrors.empty()) {
+            this->saveError("Unable to gather the geometry's layers; see the console for details.");
+        }
+        return ErrorCode::BAD_GEO;
+    }
+
+    // Base materials, then the multiproperties for stacks of layers, over a material or not. They refer to the
+    // color and texture groups, so they come after them.
     if ((myError = this->saveBaseMaterials(geo)) != SOP_Save3mf::ErrorCode::SUCCESS) {
+        return myError;
+    }
+    if ((myError = this->saveMultiproperties(geo)) != SOP_Save3mf::ErrorCode::SUCCESS) {
         return myError;
     }
 
@@ -1542,18 +1575,23 @@ SOP_Save3mf::buildModel(const GU_Detail* input) {
         return ErrorCode::BAD_GEO;
     }
 
-    // Color groups nothing refers to are taken out, so the file doesn't look as if it has colors (Read3mf would
-    // color every triangle from them). The default color group comes after the colorgroup in the file, so it's
-    // taken out first: taking out the earlier one first would move the later one's text from where it was recorded.
+    // The textures, colors, base materials and multiproperties, at the start of <resources>, before everything that
+    // refers to them. Color groups nothing refers to are left out, so the file doesn't look as if it has colors
+    // (Read3mf would color every triangle from them):
+    // - The colorgroup of Cd, where no triangle uses it: with base materials, triangles whose color is their
+    //   material's display color are written with the material alone (e.g. a file read with Read3mf and saved
+    //   back), and triangles with layers, textures or shader base colors don't use Cd.
     // - The default color group, if every mesh has volume data and no color of its own.
-    if (this->defaultColorPos != std::string::npos && !this->defaultColorUsed) {
-        this->modelOutput.erase(this->defaultColorPos, this->defaultColorLength);
-    }
-    // - The colorgroup, with base materials, where triangles whose color is their material's display color are
-    //   written with the material alone (e.g. a file read with Read3mf and saved back).
-    if (!this->baseMaterials.empty() && this->colorgroupId >= 0 && !this->colorgroupUsed
-        && this->colorgroupPos != std::string::npos) {
-        this->modelOutput.erase(this->colorgroupPos, this->colorgroupLength);
+    {
+        std::string material = this->textureOutput + this->layerTextureOutput + this->baseColorGroupOutput;
+        if (this->colorgroupUsed) {
+            material += this->colorgroupOutput;
+        }
+        material += this->layerColorOutput + this->baseMaterialOutput + this->multiOutput;
+        if (this->defaultColorUsed) {
+            material += this->defaultColorOutput;
+        }
+        this->modelOutput.insert(this->materialPos, material);
     }
 
     // End of the model information
@@ -1699,7 +1737,8 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
     // so no default color covers its volume data at the surface. A base material is a surface property, so a mesh
     // with materials names its material as usual.
     const bool noSurfaceProperty = !useMaterials && volumeDataId > 0 && this->colorType == ColorTypes::NONE
-                                   && !this->hasFileTexture && this->primColorDict.empty();
+                                   && !this->hasFileTexture && this->primColorDict.empty()
+                                   && this->primMulti.empty();
 
     // First add the object string with default property info
     std::string uuid_str = generatePseudoUUID();
@@ -1781,8 +1820,9 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
         LOG_DEBUG(false, "    My points in order are " + std::to_string(myPoints[0]) + ", "
             + std::to_string(myPoints[1]) + ", " + std::to_string(myPoints[2]));
         
-        // With base materials: multiproperties for a triangle with a color of its own, otherwise the material,
-        // with no pid if it's the object's default. (Base materials MUST NOT form gradients, so p1 alone.)
+        // With base materials: multiproperties for a triangle with something over its material (layers, a color of
+        // its own, or a file texture; see saveMultiproperties()), otherwise the material, with no pid if it's the
+        // object's default. (Base materials MUST NOT form gradients, so p1 alone.)
         if (useMaterials) {
             st << "    <triangle v1=\"" << myPoints[0] << "\" v2=\"" << myPoints[1] << "\" v3=\"" << myPoints[2] << "\"";
             auto multi = this->primMulti.find(static_cast<int>(primIndex));
@@ -1798,6 +1838,20 @@ SOP_Save3mf::write3mfObjectMesh(const GU_Detail* gdp, int objId, const std::stri
                 st << " pid=\"" << this->baseGroupId << "\" p1=\"" << this->primBase[primIndex] << "\"";
             }
             st << "/>\n";
+            this->modelOutput.append(st.str());
+            continue;
+        }
+
+        // A stack of layers (the layers attribute): multiproperties, or a single layer's group (saveMultiproperties())
+        if (auto multi = this->primMulti.find(static_cast<int>(primIndex)); multi != this->primMulti.end()) {
+            int m1 = multi->second[1];
+            int m3 = multi->second[3];
+            if (flipWinding) {
+                std::swap(m1, m3);
+            }
+            st << "    <triangle v1=\"" << myPoints[0] << "\" v2=\"" << myPoints[1] << "\" v3=\"" << myPoints[2]
+               << "\" pid=\"" << multi->second[0] << "\" p1=\"" << m1 << "\" p2=\"" << multi->second[2]
+               << "\" p3=\"" << m3 << "\"/>\n";
             this->modelOutput.append(st.str());
             continue;
         }
@@ -3551,6 +3605,65 @@ SOP_Save3mf::writeFieldVolume(const GU_Detail* gdp, FieldPart& part) {
 
 
 //
+// Add a texture file to the package: an <m:texture2d> (in textureOutput), under a name of its own in /3D/Texture/
+// (files with the same name from different folders get a number added), and the file itself, which doOutput()
+// copies in. textureId is its resource id. The caller checks first that the file isn't already in (primTextDict).
+// Used for shaders' textures (saveTextures()) and texture layers (saveLayers()).
+//
+SOP_Save3mf::ErrorCode
+SOP_Save3mf::addTexture(const std::string& path, int& textureId) {
+    // Convert texture file path to std::filesystem::path for cross-platform handling
+    std::filesystem::path fsPath(path);
+    std::string tFileStr = fsPath.filename().string();
+    // Sanitize filename - replace characters that are problematic in URLs and filenames
+    // This deals with the ? I was getting from opdef filenames that had ? in them as a separator
+    std::replace(tFileStr.begin(), tFileStr.end(), '?', '_');
+    std::replace(tFileStr.begin(), tFileStr.end(), ':', '_');
+    std::replace(tFileStr.begin(), tFileStr.end(), '*', '_');
+    std::replace(tFileStr.begin(), tFileStr.end(), '"', '_');
+    
+    std::string suffix = fsPath.extension().string();
+    std::string testname = fsPath.stem().string();
+    const std::string &textureFileKey = path;
+
+    LOG_DEBUG(this->debug, "    We got texture info file: " << tFileStr);
+
+    // Test if base name has been seen before, find a unique name if so
+    if (this->primTextBaseDict.find(testname) != this->primTextBaseDict.end()) {
+        int num = 1;
+        std::string candidateName = testname;
+        while (this->primTextBaseDict.find(candidateName) != this->primTextBaseDict.end()) {
+            candidateName = testname + std::to_string(num);
+            num++;
+        }
+        tFileStr = candidateName + suffix;
+        this->primTextBaseDict[candidateName] = 1;
+    } else {
+        this->primTextBaseDict[testname] = 1;
+    }
+
+    this->primTextRewriteDict[textureFileKey] = tFileStr;
+    this->primTextDict[textureFileKey] = textureId = this->resourceId;
+    ++this->resourceId;
+
+    // Add texture to output
+    std::string stringy = std::string("<m:texture2d id=\"") + std::to_string(textureId)
+        + std::string("\" path=\"/3D/Texture/") + tFileStr + std::string("\" contenttype=\"image/");
+    std::string lower_s = return_lower(suffix);
+    if (lower_s == std::string(".jpg") || lower_s == std::string(".jpeg")) {
+        stringy = stringy + std::string("jpeg\" tilestyleu=\"wrap\" tilestylev=\"wrap\" />\n");
+    } else if (lower_s == std::string(".png")) {
+        stringy = stringy + std::string("png\" tilestyleu=\"wrap\" tilestylev=\"wrap\" />\n");
+    } else {
+        std::cerr << "Unaccepted texture file type suffix: " << suffix << std::endl;
+        return ErrorCode::BAD_GEO;
+    }
+    this->textureOutput.append(stringy);
+    return ErrorCode::SUCCESS;
+}
+
+
+//
 // Go through the part and find the material assignments for all the primitives/vertices.
 // Currently, even if the textures are repeated, I list a tex2coord for each vertex of each primitive.
 // This should be optimized.
@@ -3579,6 +3692,12 @@ SOP_Save3mf::saveTextures(const GU_Detail* gdp) {
         return ErrorCode::BAD_GEO;
     }
     LOG_DEBUG(this->debug, "We have file-based or base color texture on this part, at least somewhere.");
+
+    // Triangles with layers (the layers attribute, saveLayers()) take their surface from those alone, so their
+    // shaders are skipped here: no texture2dgroup or colorgroup entries that nothing would use
+    GA_ROHandleS layers_h(gdp, GA_ATTRIB_PRIMITIVE, "layers");
+    GA_Size overShader = 0;
+    GA_Index firstOverShader = -1;
 
     // Find the material path for each prim
     int thisTextureId = -1; // -1 cannot be a resourceId, so we can initialize with it
@@ -3609,6 +3728,18 @@ SOP_Save3mf::saveTextures(const GU_Detail* gdp) {
             this->primTexts.push_back(-1);
             LOG_DEBUG(this->debug, "    The shader " << shaderstring << " has no base color, so its color is Cd's.");
             continue;
+        }
+
+        if (layers_h.isValid()) {
+            const UT_StringHolder& layers = layers_h.get(offset);
+            if (layers.isstring() && layers.toStdString().find_first_not_of(" \t\n\r") != std::string::npos) {
+                if (overShader == 0) {
+                    firstOverShader = primNum;
+                }
+                ++overShader;
+                this->primTexts.push_back(-1);
+                continue;
+            }
         }
 
         // Check which type of texture -- returns 0 or 1 (false or true)
@@ -3776,56 +3907,19 @@ SOP_Save3mf::saveTextures(const GU_Detail* gdp) {
             LOG_DEBUG(this->debug, "    We already have this texture, with resourceId " << thisTextureId);
             this->primTexts.push_back(thisTextureId);
         } else { // New texture with a new path
-            // Convert texture file path to std::filesystem::path for cross-platform handling
-            std::filesystem::path fsPath(textureFilePath.toStdString());
-            std::string tFileStr = fsPath.filename().string();
-            // Sanitize filename - replace characters that are problematic in URLs and filenames
-            // This deals with the ? I was getting from opdef filenames that had ? in them as a separator
-            std::replace(tFileStr.begin(), tFileStr.end(), '?', '_');
-            std::replace(tFileStr.begin(), tFileStr.end(), ':', '_');
-            std::replace(tFileStr.begin(), tFileStr.end(), '*', '_');
-            std::replace(tFileStr.begin(), tFileStr.end(), '"', '_');
-            
-            std::string suffix = fsPath.extension().string();
-            std::string testname = fsPath.stem().string();
-            std::string textureFileKey = textureFilePath.toStdString();
-
-            LOG_DEBUG(this->debug, "    We got texture info file: " << tFileStr);
-
-            // Test if base name has been seen before, find a unique name if so
-            if (this->primTextBaseDict.find(testname) != this->primTextBaseDict.end()) {
-                int num = 1;
-                std::string candidateName = testname;
-                while (this->primTextBaseDict.find(candidateName) != this->primTextBaseDict.end()) {
-                    candidateName = testname + std::to_string(num);
-                    num++;
-                }
-                tFileStr = candidateName + suffix;
-                this->primTextBaseDict[candidateName] = 1;
-            } else {
-                this->primTextBaseDict[testname] = 1;
+            ErrorCode added = this->addTexture(textureFileKey, thisTextureId);
+            if (added != ErrorCode::SUCCESS) {
+                return added;
             }
-
-            this->primTextRewriteDict[textureFileKey] = tFileStr;
-            this->primTextDict[textureFileKey] = thisTextureId = this->resourceId;
-            ++this->resourceId;
-
-            // Add texture to output
-            std::string stringy = std::string("<m:texture2d id=\"") + std::to_string(thisTextureId)
-                + std::string("\" path=\"/3D/Texture/") + tFileStr + std::string("\" contenttype=\"image/");
-            std::string lower_s = return_lower(suffix);
-            if (lower_s == std::string(".jpg") || lower_s == std::string(".jpeg")) {
-                stringy = stringy + std::string("jpeg\" tilestyleu=\"wrap\" tilestylev=\"wrap\" />\n");
-            } else if (lower_s == std::string(".png")) {
-                stringy = stringy + std::string("png\" tilestyleu=\"wrap\" tilestylev=\"wrap\" />\n");
-            } else {
-                std::cerr << "Unaccepted texture file type suffix: " << suffix << std::endl;
-                return ErrorCode::BAD_GEO;
-            }
-            this->modelOutput.append(stringy);
             this->primTexts.push_back(thisTextureId);
 
         }
+    }
+
+    if (overShader > 0) {
+        this->saveWarning(std::to_string(overShader) + " triangle(s) have both the 'layers' attribute and a shader "
+            "(shop_materialpath) with a texture or base color, starting with primitive "
+            + std::to_string(firstOverShader) + ". Their layers were written; the shader was ignored.");
     }
 
     if (!this->hasFileTexture) {
@@ -3851,7 +3945,7 @@ SOP_Save3mf::saveTextures(const GU_Detail* gdp) {
         int vertIndex = 0; // An index into the 3mf list of vertices/points
         std::string stringy = std::string("<m:texture2dgroup id=\"") + std::to_string(this->resourceId)
             + std::string("\" texid=\"") + std::to_string(textureId) + std::string("\">\n");
-        this->modelOutput.append(stringy);
+        this->textureOutput.append(stringy);
         int textGroupId = this->resourceId;
         ++this->resourceId;
         //LOG_DEBUG(this->debug, std::string("Set texture group id to ") + std::to_string(textGroupId));
@@ -3881,12 +3975,7 @@ SOP_Save3mf::saveTextures(const GU_Detail* gdp) {
                 UT_Vector2 uv;
                 for (GA_Offset vOffset : vertices) {
                     uv = UV_h.get(vOffset);
-                    {
-                        std::stringstream st;
-                        st << std::fixed << std::setprecision(3) << "  <m:tex2coord u=\"" << std::setw(3) << uv[0] << "\" v=\""
-                            << std::setw(3) << uv[1] << "\"/>\n";
-                        this->modelOutput.append(st.str());
-                    }
+                    this->textureOutput.append(texCoordText(uv));
                 }
                 // record indices into texture groups for the prim's vertices
                 if (this->flip) {
@@ -3901,7 +3990,7 @@ SOP_Save3mf::saveTextures(const GU_Detail* gdp) {
             }
 
         }
-        this->modelOutput.append(std::string("</m:texture2dgroup>\n"));
+        this->textureOutput.append(std::string("</m:texture2dgroup>\n"));
     }
     
     //LOG_DEBUG(this->debug, "Before leaving saveTextures: \n");
@@ -3970,7 +4059,7 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
         {
             std::stringstream st;
             st << "<m:colorgroup id=\"" << this->resourceId << "\">\n";
-            this->modelOutput.append(st.str());
+            this->baseColorGroupOutput.append(st.str());
         }
         this->primColorTextureGroupId = this->resourceId;
         ++this->resourceId;
@@ -3992,11 +4081,11 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
                     st << "  <m:color color=\"#";
                     st << converted;
                     st << "\"/>\n";
-                    this->modelOutput.append(st.str());
+                    this->baseColorGroupOutput.append(st.str());
                 }
             }            
         }
-        this->modelOutput.append("</m:colorgroup>\n");
+        this->baseColorGroupOutput.append("</m:colorgroup>\n");
     }
 
     // Now go on to do normal color recording -- when we write out the mesh we'll override with
@@ -4036,8 +4125,7 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
         return ErrorCode::SUCCESS;
     }
 
-    this->colorgroupPos = this->modelOutput.size();
-    this->modelOutput.append("<m:colorgroup id=\"" + std::to_string(this->resourceId) + "\">\n");
+    this->colorgroupOutput.append("<m:colorgroup id=\"" + std::to_string(this->resourceId) + "\">\n");
     this->colorgroupId = this->resourceId;
     ++this->resourceId;
     // Add this colorgroup if it isn't already there
@@ -4074,9 +4162,9 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
                 
                 LOG_DEBUG(this->debug, "prim " << pIndex << " local vert " << localVert << " color " << converted << " index " << colorIndex << " isNew " << isNew);
                 if (isNew) {
-                    this->modelOutput.append("  <m:color color=\"#");
-                    this->modelOutput.append(converted);
-                    this->modelOutput.append("\"/>\n");
+                    this->colorgroupOutput.append("  <m:color color=\"#");
+                    this->colorgroupOutput.append(converted);
+                    this->colorgroupOutput.append("\"/>\n");
                     //this->colorsByGroup->colorIndices[primIndex[vOffset] = colorIndex;
                 }
             }
@@ -4103,9 +4191,9 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
                 int colorIndex = getOrAddColor(this->colorsByGroup[this->colorgroupId], converted, pIndex, localVert, isNew);
                 LOG_DEBUG(this->debug, "prim " << pIndex << " local vert " << localVert << " color " << converted << " index " << colorIndex << " isNew " << isNew);
                 if (isNew) {
-                    this->modelOutput.append("  <m:color color=\"#");
-                    this->modelOutput.append(converted);
-                    this->modelOutput.append("\"/>\n");
+                    this->colorgroupOutput.append("  <m:color color=\"#");
+                    this->colorgroupOutput.append(converted);
+                    this->colorgroupOutput.append("\"/>\n");
                 }
             }
         }
@@ -4131,9 +4219,9 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
             LOG_DEBUG(this->debug, "prim " << pIndex << " local vert " << 0 << " ('cause this is a prim) color " << converted << " index " << colorIndex << " new " << isNew);
             
             if (isNew) {
-                this->modelOutput.append("  <m:color color=\"#");
-                this->modelOutput.append(converted);
-                this->modelOutput.append("\"/>\n");
+                this->colorgroupOutput.append("  <m:color color=\"#");
+                this->colorgroupOutput.append(converted);
+                this->colorgroupOutput.append("\"/>\n");
             }
         }
         break;
@@ -4150,16 +4238,15 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
         standardColor = {color.x(), color.y(), color.z()};
         std::string converted = convertColor(standardColor, this->convertSRGB);
 
-        this->modelOutput.append("  <m:color color=\"#");
-        this->modelOutput.append(converted);
-        this->modelOutput.append("\"/>\n");
+        this->colorgroupOutput.append("  <m:color color=\"#");
+        this->colorgroupOutput.append(converted);
+        this->colorgroupOutput.append("\"/>\n");
         // Make the default color for the part be the detail color, since that covers the whole part
         this->defaultColorResource = this->colorgroupId;
         break;
     }
     }
-    this->modelOutput.append("</m:colorgroup>\n");
-    this->colorgroupLength = this->modelOutput.size() - this->colorgroupPos;
+    this->colorgroupOutput.append("</m:colorgroup>\n");
 
     LOG_DEBUG(this->debug, "Exiting saveColors");
 
@@ -4175,16 +4262,8 @@ SOP_Save3mf::saveColors(const GU_Detail* gdp) {
 // or else mid-gray. Base material names SHOULD be unique (Core Specification), so triangles with the same name
 // share one <base>, and if they give it different display colors, the first is used, with a warning.
 //
-// A triangle with a material and a color of its own (Cd, or a shader's base color) is written as multiproperties,
-// the material as the first layer and its colorgroup over it (3mf Materials Extension, chapter 5): a colorgroup pid
-// on the triangle would replace the material, not color it. A triangle whose color is its material's display
-// color (to the byte, as written) counts as having no color of its own, so a file read with Read3mf, which gives
-// such triangles their display color as Cd, is saved back with plain base materials. One multiproperties group is
-// written per colorgroup used, holding each (material, color) pair once.
-//
-// Base materials with file textures on the same triangles would need a texture layer in the multiproperties,
-// which isn't written yet: the save stops with an error. Whether every triangle of an object has a material is
-// checked as each object is written (write3mfObjectMesh()), since objects are only known then.
+// A triangle with a material and something over it (a color, a texture, layers) is written as multiproperties, the
+// material first (saveMultiproperties()).
 //
 SOP_Save3mf::ErrorCode
 SOP_Save3mf::saveBaseMaterials(const GU_Detail* gdp) {
@@ -4257,25 +4336,308 @@ SOP_Save3mf::saveBaseMaterials(const GU_Detail* gdp) {
     // Volumes are written separately, so only the triangles count here
     this->allPrimsHaveBase = (withMaterial == numPolys);
 
-    // File textures on triangles with a material: not written together yet
-    if (this->hasFileTexture) {
-        GA_Size both = 0;
-        GA_Index first = -1;
-        for (GA_Index i = 0; i < numPrims; ++i) {
-            if (this->primBase[i] >= 0 && i < static_cast<GA_Index>(this->primTexts.size()) && this->primTexts[i] >= 0) {
-                if (both == 0) {
-                    first = i;
-                }
-                ++both;
+    // The resource id of the base group, before the multiproperties that refer to it (saveMultiproperties())
+    this->baseGroupId = this->resourceId++;
+
+    // Write them
+    this->baseMaterialOutput.append("<basematerials id=\"" + std::to_string(this->baseGroupId) + "\">\n");
+    for (const BaseMaterial &b : this->baseMaterials) {
+        this->baseMaterialOutput.append("  <base name=\"" + xmlEscape(b.name) + "\" displaycolor=\"#" + b.color + "\"/>\n");
+    }
+    this->baseMaterialOutput.append("</basematerials>\n");
+    LOG_DEBUG(this->debug, "Wrote " << this->baseMaterials.size() << " base materials");
+    return ErrorCode::SUCCESS;
+}
+
+
+//
+// Layered surface properties from attributes (saveLayers() reads them; saveMultiproperties() writes them):
+//
+//   layers           primitive string   the layers' kinds, bottom to top, separated by spaces: color or texture,
+//                                       e.g. "color texture". Over the triangle's base material, if it has one.
+//   layer<k>_Cd      vertex, point, primitive or detail vector: color layer k's color, linear (k counts from 0)
+//   layer<k>_alpha   vertex, point, primitive or detail float: color layer k's coverage (1 if there's none)
+//   layer<k>_texture primitive or detail string: texture layer k's image file (PNG or JPEG); its alpha says where
+//                                       the layer covers what's beneath
+//   layer<k>_uv      vertex or point vector: texture layer k's uvs. A stack with a single texture layer can use uv.
+//
+// A triangle with layers takes its surface properties from them alone: its Cd and any shader texture or base color
+// are ignored (saveTextures() skips its shader, and warns). A stack of one layer and no material is written as that layer's group
+// on the triangle; anything more as multiproperties (3mf Materials Extension, chapter 5), which allows at most one
+// color layer. Color layers go into a colorgroup of their own (with alpha), texture layers into a texture2dgroup per
+// image file. The groups are written here (layerColorOutput, layerTextureOutput); the stacks go in primLayers.
+//
+SOP_Save3mf::ErrorCode
+SOP_Save3mf::saveLayers(const GU_Detail* gdp) {
+    LOG_DEBUG(this->debug, "Entering saveLayers");
+    const GA_Attribute* layersAttr = gdp->findPrimitiveAttribute("layers");
+    if (layersAttr == nullptr) {
+        return ErrorCode::SUCCESS;
+    }
+    GA_ROHandleS layers_h(layersAttr);
+    if (!layers_h.isValid()) {
+        this->saveWarning("The 'layers' attribute isn't a string attribute, so it was ignored. It needs to be a string "
+            "primitive attribute listing each triangle's layers, bottom to top, e.g. s@layers = \"color texture\";");
+        return ErrorCode::SUCCESS;
+    }
+
+    // Attributes, found once by name: the first class that has one, in the order given (as Cd: vertex first)
+    struct Found {
+        const GA_Attribute* attr = nullptr;
+        GA_AttributeOwner   owner = GA_ATTRIB_INVALID;
+    };
+    std::map<std::string, Found> found;
+    auto findAttrib = [&](const std::string& name, std::initializer_list<GA_AttributeOwner> owners) -> Found {
+        const std::string key = name + "/" + std::to_string(owners.size());
+        auto it = found.find(key);
+        if (it != found.end()) {
+            return it->second;
+        }
+        Found f;
+        for (GA_AttributeOwner owner : owners) {
+            const GA_Attribute* a = gdp->findAttribute(owner, name.c_str());
+            if (a != nullptr) {
+                f.attr = a;
+                f.owner = owner;
+                break;
             }
         }
-        if (both > 0) {
-            this->saveError(std::to_string(both) + " triangle(s) have both a base material (the '"
-                + this->materialAttrib + "' attribute) and a file texture, starting with primitive "
-                + std::to_string(first) + ". Save3mf doesn't yet write a texture over a base material. Remove "
-                "the material or the texture from those triangles.");
-            return ErrorCode::BAD_GEO;
+        found[key] = f;
+        return f;
+    };
+    // The element an attribute of a class holds for a vertex of a primitive
+    auto elementOf = [&](GA_AttributeOwner owner, GA_Offset primOff, GA_Offset vtxOff) -> GA_Offset {
+        switch (owner) {
+        case GA_ATTRIB_VERTEX:      return vtxOff;
+        case GA_ATTRIB_POINT:       return gdp->vertexPoint(vtxOff);
+        case GA_ATTRIB_PRIMITIVE:   return primOff;
+        default:                    return GA_Offset(0);    // detail
         }
+    };
+    // A color as written, with its alpha (as two more hex digits) when it isn't fully opaque
+    auto colorText = [&](const UT_Vector3& c, float alpha) -> std::string {
+        std::string hex = convertColor({c.x(), c.y(), c.z()}, this->convertSRGB);
+        int a = 0;
+        if (alpha >= 1.0f) {
+            a = 255;
+        } else if (alpha > 0.0f) {
+            a = std::min(255, static_cast<int>(alpha * 255.0f + 0.5f));
+        }
+        if (a < 255) {
+            std::stringstream st;
+            st << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << a;
+            hex += st.str();
+        }
+        return hex;
+    };
+
+    // The colorgroup of color layers: color -> index
+    std::unordered_map<std::string, int> layerColors;
+    // A texture2dgroup per image file of texture layers, in the order they first appear
+    struct LayerTextureGroup {
+        int             id = -1;
+        int             textureId = -1;
+        std::string     coords;
+        int             count = 0;
+    };
+    std::map<std::string, size_t> textureGroupIndex;
+    std::vector<LayerTextureGroup> textureGroups;
+
+    for (GA_Iterator it(gdp->getPrimitiveRange()); !it.atEnd(); ++it) {
+        const GA_Offset primOff = *it;
+        const GA_Primitive* prim = gdp->getPrimitive(primOff);
+        if (prim->getTypeId() != GA_PRIMPOLY || prim->getVertexCount() != 3) {
+            continue; // Volumes are written separately; other polygons stop the save elsewhere
+        }
+        const UT_StringHolder& text = layers_h.get(primOff);
+        if (!text.isstring()) {
+            continue;
+        }
+        std::vector<std::string> kinds;
+        {
+            std::istringstream words(text.toStdString());
+            std::string word;
+            while (words >> word) {
+                kinds.push_back(word);
+            }
+        }
+        if (kinds.empty()) {
+            continue;
+        }
+        const GA_Index primIndex = gdp->primitiveIndex(primOff);
+        const std::string where = "Primitive " + std::to_string(primIndex) + " (layers \"" + text.toStdString() + "\")";
+        const size_t textureLayers = std::count(kinds.begin(), kinds.end(), std::string("texture"));
+
+        LayerStack stack;
+        int colorLayers = 0;
+        for (size_t k = 0; k < kinds.size(); ++k) {
+            const std::string prefix = "layer" + std::to_string(k) + "_";
+            std::array<int, 3> indices = {0, 0, 0};
+            if (kinds[k] == "color") {
+                if (++colorLayers > 1) {
+                    this->saveError(where + " has more than one color layer. A 3mf multiproperties stack can hold "
+                        "only one (3mf Materials Extension); combine the colors into one layer, or make one of them "
+                        "a texture.");
+                    return ErrorCode::BAD_GEO;
+                }
+                const Found c = findAttrib(prefix + "Cd", {GA_ATTRIB_VERTEX, GA_ATTRIB_POINT, GA_ATTRIB_PRIMITIVE,
+                                                           GA_ATTRIB_DETAIL});
+                GA_ROHandleV3 c_h(c.attr);
+                if (c.attr == nullptr || !c_h.isValid()) {
+                    this->saveError(where + ": layer " + std::to_string(k) + " is a color layer, but there's no "
+                        "vector attribute '" + prefix + "Cd' for its color (vertex, point, primitive or detail).");
+                    return ErrorCode::BAD_GEO;
+                }
+                const Found a = findAttrib(prefix + "alpha", {GA_ATTRIB_VERTEX, GA_ATTRIB_POINT, GA_ATTRIB_PRIMITIVE,
+                                                              GA_ATTRIB_DETAIL});
+                GA_ROHandleF a_h(a.attr);
+                if (a.attr != nullptr && !a_h.isValid()) {
+                    this->saveError(where + ": the attribute '" + prefix + "alpha' isn't a float attribute.");
+                    return ErrorCode::BAD_GEO;
+                }
+                if (this->layerColorGroupId < 0) {
+                    this->layerColorGroupId = this->resourceId++;
+                }
+                for (int v = 0; v < 3; ++v) {
+                    const GA_Offset vtx = prim->getVertexOffset(v);
+                    const UT_Vector3 color = c_h.get(elementOf(c.owner, primOff, vtx));
+                    const float alpha = (a.attr != nullptr) ? a_h.get(elementOf(a.owner, primOff, vtx)) : 1.0f;
+                    const std::string hex = colorText(color, alpha);
+                    auto known = layerColors.find(hex);
+                    if (known == layerColors.end()) {
+                        indices[v] = static_cast<int>(layerColors.size());
+                        layerColors[hex] = indices[v];
+                        this->layerColorOutput.append("  <m:color color=\"#" + hex + "\"/>\n");
+                    } else {
+                        indices[v] = known->second;
+                    }
+                }
+                stack.groups.push_back(this->layerColorGroupId);
+            } else if (kinds[k] == "texture") {
+                // The image file
+                const Found t = findAttrib(prefix + "texture", {GA_ATTRIB_PRIMITIVE, GA_ATTRIB_DETAIL});
+                GA_ROHandleS t_h(t.attr);
+                if (t.attr == nullptr || !t_h.isValid()) {
+                    this->saveError(where + ": layer " + std::to_string(k) + " is a texture layer, but there's no "
+                        "string attribute '" + prefix + "texture' naming its image file (primitive or detail).");
+                    return ErrorCode::BAD_GEO;
+                }
+                UT_String expanded(UT_String::ALWAYS_DEEP, t_h.get(elementOf(t.owner, primOff, GA_INVALID_OFFSET)).c_str());
+                expanded.expandVariables();     // e.g. $HIP
+                const std::string path = expanded.toStdString();
+                if (path.empty()) {
+                    this->saveError(where + ": the '" + prefix + "texture' attribute is empty, so texture layer "
+                        + std::to_string(k) + " has no image file.");
+                    return ErrorCode::BAD_GEO;
+                }
+                const std::string suffix = return_lower(fs::path(path).extension().string());
+                if (suffix != ".png" && suffix != ".jpg" && suffix != ".jpeg") {
+                    this->saveError(where + ": the texture '" + path + "' isn't a PNG or JPEG file, the formats "
+                        "3mf allows.");
+                    return ErrorCode::BAD_GEO;
+                }
+                if (path.rfind("opdef:", 0) != 0 && !fs::exists(fs::path(path))) {
+                    this->saveError(where + ": the texture file '" + path + "' doesn't exist.");
+                    return ErrorCode::BAD_GEO;
+                }
+                // Its uvs: layer<k>_uv, or with a single texture layer, uv
+                Found u = findAttrib(prefix + "uv", {GA_ATTRIB_VERTEX, GA_ATTRIB_POINT});
+                if (u.attr == nullptr && textureLayers == 1) {
+                    u = findAttrib("uv", {GA_ATTRIB_VERTEX, GA_ATTRIB_POINT});
+                }
+                // Houdini's UV nodes make uv a 3-float vector, Read3mf a 2-float one: take u and v from either
+                GA_ROHandleV3 u3_h;
+                GA_ROHandleV2 u2_h;
+                if (u.attr != nullptr && u.attr->getTupleSize() >= 3) {
+                    u3_h.bind(u.attr);
+                } else if (u.attr != nullptr) {
+                    u2_h.bind(u.attr);
+                }
+                if (u.attr == nullptr || !(u3_h.isValid() || u2_h.isValid())) {
+                    this->saveError(where + ": texture layer " + std::to_string(k) + " has no uvs. Give it a vertex "
+                        "or point attribute '" + prefix + "uv'" + (textureLayers == 1 ? std::string(" (or uv)") : "")
+                        + ".");
+                    return ErrorCode::BAD_GEO;
+                }
+                // Its texture2dgroup
+                auto known = textureGroupIndex.find(path);
+                if (known == textureGroupIndex.end()) {
+                    LayerTextureGroup g;
+                    auto texture = this->primTextDict.find(path);
+                    if (texture != this->primTextDict.end()) {
+                        g.textureId = texture->second;
+                    } else {
+                        ErrorCode added = this->addTexture(path, g.textureId);
+                        if (added != ErrorCode::SUCCESS) {
+                            this->saveError(where + ": the texture '" + path + "' couldn't be added.");
+                            return added;
+                        }
+                    }
+                    g.id = this->resourceId++;
+                    known = textureGroupIndex.emplace(path, textureGroups.size()).first;
+                    textureGroups.push_back(g);
+                }
+                LayerTextureGroup& group = textureGroups[known->second];
+                for (int v = 0; v < 3; ++v) {
+                    const GA_Offset vtx = prim->getVertexOffset(v);
+                    const GA_Offset element = elementOf(u.owner, primOff, vtx);
+                    UT_Vector2 uv;
+                    if (u3_h.isValid()) {
+                        const UT_Vector3 uvw = u3_h.get(element);
+                        uv = UT_Vector2(uvw.x(), uvw.y());
+                    } else {
+                        uv = u2_h.get(element);
+                    }
+                    group.coords.append(texCoordText(uv));
+                    indices[v] = group.count++;
+                }
+                stack.groups.push_back(group.id);
+            } else {
+                this->saveError(where + ": '" + kinds[k] + "' isn't a kind of layer. The layers attribute lists "
+                    "color or texture for each layer, bottom to top, separated by spaces.");
+                return ErrorCode::BAD_GEO;
+            }
+            stack.indices.push_back(indices);
+        }
+        this->primLayers[static_cast<int>(primIndex)] = stack;
+    }
+
+    // The groups
+    if (this->layerColorGroupId >= 0) {
+        this->layerColorOutput = "<m:colorgroup id=\"" + std::to_string(this->layerColorGroupId) + "\">\n"
+            + this->layerColorOutput + "</m:colorgroup>\n";
+    }
+    for (const LayerTextureGroup& g : textureGroups) {
+        this->layerTextureOutput.append("<m:texture2dgroup id=\"" + std::to_string(g.id) + "\" texid=\""
+            + std::to_string(g.textureId) + "\">\n" + g.coords + "</m:texture2dgroup>\n");
+    }
+    LOG_DEBUG(this->debug, "Read layers for " << this->primLayers.size() << " triangles: "
+        << layerColors.size() << " layer colors, " << textureGroups.size() << " layer textures");
+    return ErrorCode::SUCCESS;
+}
+
+
+//
+// Multiproperties (3mf Materials Extension, chapter 5): the stacks of triangles with layers (saveLayers()), and of
+// triangles with a base material and something over it. For a base material, that's its layers, or else its file
+// texture (its texture2dgroup), or else its own color (Cd, or a shader's base color, in its colorgroup). A triangle
+// whose color is its material's display color (to the byte, as written) counts as having no color of its own, so a
+// file read with Read3mf, which gives such triangles their display color as Cd, is saved back with plain base
+// materials. A colorgroup or texture pid on such a triangle would replace the material, not cover it.
+//
+// One multiproperties group is written per distinct stack (whether it has a material, and the groups of its layers,
+// in order), holding each entry (the material's index, then each layer's) once. A stack of one layer without a
+// material needs none: the triangle refers to that layer's group directly. Either way, primMulti says what to write
+// on the triangle.
+//
+// Whether every triangle of an object has a material is checked as each object is written (write3mfObjectMesh()),
+// since objects are only known then.
+//
+SOP_Save3mf::ErrorCode
+SOP_Save3mf::saveMultiproperties(const GU_Detail* gdp) {
+    LOG_DEBUG(this->debug, "Entering saveMultiproperties");
+    if (this->baseMaterials.empty() && this->primLayers.empty()) {
+        return ErrorCode::SUCCESS;
     }
 
     // The colors of the colorgroup, by index, as written
@@ -4290,55 +4652,95 @@ SOP_Save3mf::saveBaseMaterials(const GU_Detail* gdp) {
         }
     }
 
-    // The resource ids: the base group first, since the multiproperties refer to it
-    this->baseGroupId = this->resourceId++;
-
+    const GA_Size numPrims = gdp->getNumPrimitives();
     for (GA_Index i = 0; i < numPrims; ++i) {
-        const int base = this->primBase[i];
-        if (base < 0) {
+        const int base = (i < static_cast<GA_Index>(this->primBase.size())) ? this->primBase[i] : -1;
+        auto layered = this->primLayers.find(static_cast<int>(i));
+        if (base < 0 && layered == this->primLayers.end()) {
             continue;
         }
-        // The triangle's own color, if any: its colorgroup and the color index of each vertex
-        int group = -1;
-        std::array<int, 3> ci = {0, 0, 0};
-        std::array<std::string, 3> hex;
-        auto pc = this->primColorDict.find(static_cast<int>(i));
-        if (pc != this->primColorDict.end()) {
-            group = this->primColorTextureGroupId;
-            ci = {pc->second.index, pc->second.index, pc->second.index};
-            const std::string h = convertColor(pc->second.color, this->convertSRGB);
-            hex = {h, h, h};
-        } else if (this->colorType != ColorTypes::NONE && this->colorgroupId >= 0) {
-            group = this->colorgroupId;
-            if (this->colorType == ColorTypes::DETAIL) {
-                ci = {0, 0, 0};
-            } else {
-                const ColorGroup &cg = this->colorsByGroup[this->colorgroupId];
-                auto found = cg.colorIndices.find(static_cast<int>(i));
-                if (found == cg.colorIndices.end()) {
-                    continue; // No recorded color: the material alone
-                }
-                ci = found->second;
-                if (this->colorType == ColorTypes::PRIM) {
-                    ci = {ci[0], ci[0], ci[0]};
-                }
-            }
-            for (int k = 0; k < 3; ++k) {
-                hex[k] = (ci[k] >= 0 && ci[k] < static_cast<int>(groupColors.size())) ? groupColors[ci[k]] : "";
-            }
+        // The layers, bottom to top: each one's group, and its index into that group at each of the triangle's
+        // vertices (in the primitive's own vertex order)
+        std::vector<int> layerGroups;
+        std::vector<std::array<int, 3>> layerIndices;
+        if (layered != this->primLayers.end()) {
+            layerGroups = layered->second.groups;
+            layerIndices = layered->second.indices;
         } else {
-            continue; // No color: the material alone
+            // A base material and what's over it, if anything: a file texture comes first, then a shader's base
+            // color, then Cd, as for triangles without a material (write3mfObjectMesh())
+            auto tex = this->hasFileTexture && i < static_cast<GA_Index>(this->primTexts.size())
+                && this->primTexts[i] >= 0 ? this->primTextGroup.find(static_cast<int>(i)) : this->primTextGroup.end();
+            if (tex != this->primTextGroup.end()) {
+                // A file texture: its texture2dgroup, and the tex2coords saveTextures() wrote for this triangle.
+                // Those are recorded in the order the triangle is written with Flip Normals, so put them back in the
+                // primitive's own order; the vertices are reordered for the winding when the triangle is written.
+                auto coords = this->primTextCoords.find(static_cast<int>(i));
+                if (coords == this->primTextCoords.end()) {
+                    this->saveError("No texture coordinates were recorded for primitive " + std::to_string(i)
+                        + ", which has a file texture.");
+                    return ErrorCode::BAD_GEO;
+                }
+                std::array<int, 3> c = coords->second;
+                if (this->flip) {
+                    std::swap(c[0], c[2]);
+                }
+                layerGroups.push_back(tex->second);
+                layerIndices.push_back(c);
+            } else {
+                // The triangle's own color, if any: its colorgroup and the color index of each vertex
+                int group = -1;
+                std::array<int, 3> ci = {0, 0, 0};
+                std::array<std::string, 3> hex;
+                auto pc = this->primColorDict.find(static_cast<int>(i));
+                if (pc != this->primColorDict.end()) {
+                    group = this->primColorTextureGroupId;
+                    ci = {pc->second.index, pc->second.index, pc->second.index};
+                    const std::string h = convertColor(pc->second.color, this->convertSRGB);
+                    hex = {h, h, h};
+                } else if (this->colorType != ColorTypes::NONE && this->colorgroupId >= 0) {
+                    group = this->colorgroupId;
+                    if (this->colorType == ColorTypes::DETAIL) {
+                        ci = {0, 0, 0};
+                    } else {
+                        const ColorGroup &cg = this->colorsByGroup[this->colorgroupId];
+                        auto found = cg.colorIndices.find(static_cast<int>(i));
+                        if (found == cg.colorIndices.end()) {
+                            continue; // No recorded color: the material alone
+                        }
+                        ci = found->second;
+                        if (this->colorType == ColorTypes::PRIM) {
+                            ci = {ci[0], ci[0], ci[0]};
+                        }
+                    }
+                    for (int k = 0; k < 3; ++k) {
+                        hex[k] = (ci[k] >= 0 && ci[k] < static_cast<int>(groupColors.size())) ? groupColors[ci[k]] : "";
+                    }
+                } else {
+                    continue; // No color: the material alone
+                }
+                // The material's own display color counts as no color
+                const std::string &display = this->baseMaterials[base].color;
+                if (hex[0] == display && hex[1] == display && hex[2] == display) {
+                    continue;
+                }
+                layerGroups.push_back(group);
+                layerIndices.push_back(ci);
+            }
         }
-        // The material's own display color counts as no color
-        const std::string &display = this->baseMaterials[base].color;
-        if (hex[0] == display && hex[1] == display && hex[2] == display) {
+
+        // A single layer without a material: the layer's group itself
+        const bool hasBase = (base >= 0);
+        if (!hasBase && layerGroups.size() == 1) {
+            this->primMulti[static_cast<int>(i)] = {layerGroups[0], layerIndices[0][0], layerIndices[0][1],
+                                                    layerIndices[0][2]};
             continue;
         }
 
-        // A multiproperties entry for each vertex
+        // The multiproperties group for this stack: one per distinct stack, in the order they first appear
         MultiGroup* multi = nullptr;
         for (MultiGroup &m : this->multiGroups) {
-            if (m.colorGroup == group) {
+            if (m.hasBase == hasBase && m.layerGroups == layerGroups) {
                 multi = &m;
                 break;
             }
@@ -4346,17 +4748,28 @@ SOP_Save3mf::saveBaseMaterials(const GU_Detail* gdp) {
         if (multi == nullptr) {
             MultiGroup m;
             m.id = this->resourceId++;
-            m.colorGroup = group;
+            m.hasBase = hasBase;
+            m.layerGroups = layerGroups;
             this->multiGroups.push_back(m);
             multi = &this->multiGroups.back();
-            if (group == this->colorgroupId) {
-                this->colorgroupUsed = true;
+            for (int g : layerGroups) {
+                if (g == this->colorgroupId) {
+                    this->colorgroupUsed = true;
+                }
             }
         }
+        // An entry (the material, then each layer's index) for each vertex, each distinct entry listed once
         std::array<int, 4> entry;
         entry[0] = multi->id;
         for (int k = 0; k < 3; ++k) {
-            const std::pair<int, int> key(base, ci[k]);
+            std::vector<int> key;
+            key.reserve(layerIndices.size() + 1);
+            if (hasBase) {
+                key.push_back(base);
+            }
+            for (const std::array<int, 3> &layer : layerIndices) {
+                key.push_back(layer[k]);
+            }
             auto found = multi->index.find(key);
             if (found == multi->index.end()) {
                 const int n = static_cast<int>(multi->entries.size());
@@ -4371,22 +4784,27 @@ SOP_Save3mf::saveBaseMaterials(const GU_Detail* gdp) {
     }
 
     // Write them
-    this->modelOutput.append("<basematerials id=\"" + std::to_string(this->baseGroupId) + "\">\n");
-    for (const BaseMaterial &b : this->baseMaterials) {
-        this->modelOutput.append("  <base name=\"" + xmlEscape(b.name) + "\" displaycolor=\"#" + b.color + "\"/>\n");
-    }
-    this->modelOutput.append("</basematerials>\n");
-    for (const MultiGroup &m : this->multiGroups) {
-        this->modelOutput.append("<m:multiproperties id=\"" + std::to_string(m.id) + "\" pids=\""
-            + std::to_string(this->baseGroupId) + " " + std::to_string(m.colorGroup) + "\">\n");
-        for (const auto &e : m.entries) {
-            this->modelOutput.append("  <m:multi pindices=\"" + std::to_string(e.first) + " "
-                + std::to_string(e.second) + "\"/>\n");
+    auto joined = [](const std::vector<int>& values) {
+        std::string text;
+        for (size_t k = 0; k < values.size(); ++k) {
+            text += (k > 0 ? " " : "") + std::to_string(values[k]);
         }
-        this->modelOutput.append("</m:multiproperties>\n");
+        return text;
+    };
+    for (const MultiGroup &m : this->multiGroups) {
+        std::vector<int> pids;
+        if (m.hasBase) {
+            pids.push_back(this->baseGroupId);
+        }
+        pids.insert(pids.end(), m.layerGroups.begin(), m.layerGroups.end());
+        this->multiOutput.append("<m:multiproperties id=\"" + std::to_string(m.id) + "\" pids=\""
+            + joined(pids) + "\">\n");
+        for (const std::vector<int> &e : m.entries) {
+            this->multiOutput.append("  <m:multi pindices=\"" + joined(e) + "\"/>\n");
+        }
+        this->multiOutput.append("</m:multiproperties>\n");
     }
-    LOG_DEBUG(this->debug, "Wrote " << this->baseMaterials.size() << " base materials and "
-        << this->multiGroups.size() << " multiproperties groups");
+    LOG_DEBUG(this->debug, "Wrote " << this->multiGroups.size() << " multiproperties groups");
     return ErrorCode::SUCCESS;
 }
 
@@ -4407,11 +4825,10 @@ SOP_Save3mf::defaultColor(const GU_Detail* gdp) {
     if (this->colorType == ColorTypes::NONE
         || this->defaultColorResource == -1) {
         LOG_DEBUG(this->debug, "Making a default color group");
-        this->defaultColorPos = this->modelOutput.size();
         {
             std::stringstream st;
             st << "<m:colorgroup id=\"" << this->resourceId << "\">\n";
-            this->modelOutput.append(st.str());
+            this->defaultColorOutput.append(st.str());
         }
         this->defaultColorResource = this->resourceId;
         // Leave colorgroupId alone since regular color objects will use it and not this last default color group
@@ -4425,9 +4842,8 @@ SOP_Save3mf::defaultColor(const GU_Detail* gdp) {
             st << std::setw(2) << DEFAULT_COLOR[2];
             st << "\"/>\n";
             st << "</m:colorgroup>\n";
-            this->modelOutput.append(st.str());
+            this->defaultColorOutput.append(st.str());
         }
-        this->defaultColorLength = this->modelOutput.size() - this->defaultColorPos;
     }
     return;
 }

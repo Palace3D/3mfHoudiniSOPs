@@ -142,7 +142,12 @@ private:
     //      one <v:volumedata> per object combining them, with their voxels as PNG image stacks under /3D/volumetric/;
     //      a mesh with volume data and no surface color of its own gets no pid, so no default color covers its surface;
     //      includes 3.4's base materials
-    static constexpr const char*    EXPORTER_VERSION = "4.0";
+    // 4.1: layers from attributes (layers, layer<k>_Cd, layer<k>_alpha, layer<k>_texture, layer<k>_uv): a stack of a
+    //      color and textures, over a base material or not, as multiproperties, or a single layer's group; colors
+    //      with alpha as #RRGGBBAA; a base material with a file texture (a texture layer over the material) instead
+    //      of an error; texture coordinates with six decimals instead of three; an unused Cd colorgroup is left
+    //      out with or without base materials
+    static constexpr const char*    EXPORTER_VERSION = "4.1";
     // Color for default object-level property, unless discovered otherwise
     static constexpr std::array<int, 3>    DEFAULT_COLOR = {0xff, 0xff, 0xff};
 
@@ -350,19 +355,27 @@ private:
 
     // What to use for the default color on the model. Not sure I have to do this.
     int             defaultColorResource = -1;
-    // Where defaultColor() wrote the default white color group in modelOutput, and whether any object or triangle
-    // refers to it. Unused (every mesh has volume data and no color), it's taken out again, so a reader doesn't
-    // take the file for one with colors.
-    size_t          defaultColorPos = std::string::npos;
-    size_t          defaultColorLength = 0;
+    // Whether any object or triangle refers to the default white color group (defaultColor()). Unused (every mesh
+    // has volume data and no color), it's left out of the file, so a reader doesn't take the file for one with
+    // colors.
     bool            defaultColorUsed = false;
 
-    // Where saveColors() wrote the colorgroup colorgroupId in modelOutput, and whether anything refers to it. With
-    // base materials, a triangle whose Cd is its material's display color is written with the material alone, so
-    // the colorgroup can end up unused (a file read with Read3mf and saved back); then it's taken out again.
-    size_t          colorgroupPos = std::string::npos;
-    size_t          colorgroupLength = 0;
+    // Whether anything refers to the colorgroup colorgroupId (saveColors()). With base materials, a triangle whose Cd
+    // is its material's display color is written with the material alone, so the colorgroup can end up unused (a
+    // file read with Read3mf and saved back); then it's left out of the file.
     bool            colorgroupUsed = false;
+
+    // The material resources, each written into a string of its own as it's gathered, and put into modelOutput at
+    // materialPos (just after <resources>) once the meshes are written, when it's known which are used (buildModel()):
+    std::string     textureOutput;          // <m:texture2d>s and <m:texture2dgroup>s (saveTextures())
+    std::string     baseColorGroupOutput;   // the colorgroup of shaders' base colors, primColorTextureGroupId
+    std::string     colorgroupOutput;       // the colorgroup of Cd, colorgroupId (saveColors())
+    std::string     layerTextureOutput;     // <m:texture2dgroup>s of texture layers (saveLayers())
+    std::string     layerColorOutput;       // the colorgroup of color layers, layerColorGroupId (saveLayers())
+    std::string     baseMaterialOutput;     // <basematerials> (saveBaseMaterials())
+    std::string     multiOutput;            // <m:multiproperties> (saveMultiproperties())
+    std::string     defaultColorOutput;     // the default white color group (defaultColor())
+    size_t          materialPos = std::string::npos;
 
     // Base materials (see saveBaseMaterials()): each distinct name of the Material Attribute, with its display
     // color as written (sRGB hex), in the order they first appear, as one <basematerials> group.
@@ -376,17 +389,30 @@ private:
     std::vector<int>            primBase;
     // Every primitive has a base material, so no default color group is needed
     bool                        allPrimsHaveBase = false;
-    // Multiproperties for triangles with both a base material and a color: one group per colorgroup used, holding
-    // each (base index, color index) pair once
+    // Layers from the layers attributes (saveLayers()), by primitive index: each layer's group (the colorgroup of
+    // color layers, or a texture2dgroup), bottom to top, and its index into that group at each of the triangle's
+    // vertices, in the primitive's own vertex order
+    struct LayerStack {
+        std::vector<int>                    groups;
+        std::vector<std::array<int, 3>>     indices;
+    };
+    std::unordered_map<int, LayerStack>     primLayers;
+    int                                     layerColorGroupId = -1;
+    // Multiproperties for stacks: triangles with layers, and triangles with a base material and something over it.
+    // One group per distinct stack: whether it starts with the base materials group, and layerGroups, the
+    // colorgroups and texture2dgroups of its layers, bottom to top. Each entry (the base index if there is one, then
+    // one index per layer) is held once.
     struct MultiGroup {
         int                                 id = -1;
-        int                                 colorGroup = -1;
-        std::map<std::pair<int, int>, int>  index;
-        std::vector<std::pair<int, int>>    entries;
+        bool                                hasBase = true;
+        std::vector<int>                    layerGroups;
+        std::map<std::vector<int>, int>     index;
+        std::vector<std::vector<int>>       entries;
     };
     std::vector<MultiGroup>     multiGroups;
-    // By primitive index: the multiproperties group id and the entry for each of its three vertices (in the
-    // primitive's own vertex order), for triangles written as multiproperties
+    // By primitive index: what a triangle with a stack refers to (a multiproperties group, or for a single layer
+    // without a material, that layer's group), and its index for each of the three vertices (in the primitive's own
+    // vertex order)
     std::unordered_map<int, std::array<int, 4>> primMulti;
 
     // In order of prim number, which texture (resourceId) does this prim have? -1 means none.
@@ -459,7 +485,10 @@ private:
     SOP_Save3mf::ErrorCode  saveColors(const GU_Detail* gdp);
     void                    defaultColor(const GU_Detail* gdp);
     SOP_Save3mf::ErrorCode  saveTextures(const GU_Detail* gdp);
+    SOP_Save3mf::ErrorCode  saveLayers(const GU_Detail* gdp);
     SOP_Save3mf::ErrorCode  saveBaseMaterials(const GU_Detail* gdp);
+    SOP_Save3mf::ErrorCode  saveMultiproperties(const GU_Detail* gdp);
+    SOP_Save3mf::ErrorCode  addTexture(const std::string& path, int& textureId);
     SOP_Save3mf::ErrorCode  doOutput();
     SOP_Save3mf::ErrorCode  save3mfArchive(const std::vector<SOP_Save3mf::FileEntry>& files_to_add);
     SOP_Save3mf::ErrorCode  clearData();

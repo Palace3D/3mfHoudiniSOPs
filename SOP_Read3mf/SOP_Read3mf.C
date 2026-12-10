@@ -5004,8 +5004,8 @@ SOP_Read3mf::colorFromTexture(const TextureGroupData &textureData, int pindex, P
     std::string texturePathFs;
     texturePathFs = textureData.texturePath; 
 
-    std::vector<UT_Vector2> coordArray = textureData.coords;
-    if (coordArray.size() <= pindex || pindex < 0) {
+    const std::vector<UT_Vector2>& coordArray = textureData.coords;
+    if (pindex < 0 || static_cast<int>(coordArray.size()) <= pindex) {
         std::cerr << "Error: Index into array of texture coordinates is out of bounds." << std::endl;
         LOG_DEBUG(false, "pindex is " << pindex << " and size of coordArray is " << coordArray.size());
         return ErrorCode::BAD_3MF;
@@ -5035,50 +5035,55 @@ SOP_Read3mf::ErrorCode
 SOP_Read3mf::colorFromMulti(const MultiData &multiData, int pindex, PixelColor &returnColor) {
     LOG_DEBUG(this->debug, "Entering colorFromMulti");
 
-    std::vector<int> layerList = multiData.multiPids;
-    std::vector<MultiType> multiTypes = multiData.multiTypes;
-    std::vector<int> pindices = multiData.multiPindices[pindex];
-    PixelColor color;
+    if (pindex < 0 || pindex >= static_cast<int>(multiData.multiPindices.size())) {
+        std::cerr << "Error: Index " << pindex << " into multiproperties group " << multiData.id
+            << " is out of range." << std::endl;
+        return ErrorCode::BAD_3MF;
+    }
+    // References, not copies: this runs three times for every triangle of a multiproperties group without textures
+    const std::vector<int>& layerList = multiData.multiPids;
+    const std::vector<MultiType>& multiTypes = multiData.multiTypes;
+    const std::vector<int>& pindices = multiData.multiPindices[pindex];
     std::vector<PixelColor> colorsToBlend;
+    colorsToBlend.reserve(layerList.size());
 
     LOG_DEBUG(this->debug, "We have layer list size of " << layerList.size());
 
-    for (int i = 0; i < layerList.size(); ++i) {
+    for (size_t i = 0; i < layerList.size(); ++i) {
         LOG_DEBUG(this->debug, "Cycle " << i);
-        int pid = layerList[i];
-        int index = pindices[i];
+        const int pid = layerList[i];
+        const int index = (i < pindices.size()) ? pindices[i] : 0;
         if (multiTypes[i] == MultiType::COLOR) {
-            LOG_DEBUG(this->debug, "For group " << pid << " it's color");
-            LOG_DEBUG(this->debug, "and we're using index " << index);
-	    if (colorDict.find(pid) == colorDict.end() || index >= static_cast<int>(colorDict.at(pid).size())) {
-    		std::cerr << "Error: Invalid colorgroup id or index in multi-property layer." << std::endl;
-    		return ErrorCode::OTHER;
-	    }
-            PixelColor color = colorDict[pid][index];
-            LOG_DEBUG(this->debug, "and the color is " << color);
-            colorsToBlend.push_back(color);
+            auto itc = colorDict.find(pid);
+            if (itc == colorDict.end() || index < 0 || index >= static_cast<int>(itc->second.size())) {
+                std::cerr << "Error: Invalid colorgroup id or index in multi-property layer." << std::endl;
+                return ErrorCode::OTHER;
+            }
+            colorsToBlend.push_back(itc->second[index]);
         } else if (multiTypes[i] == MultiType::BASE) {
-            LOG_DEBUG(this->debug, "For group " << pid << " it's base");
-            LOG_DEBUG(this->debug, "and we're using index " << index);
-	    if (basematDict.find(pid) == basematDict.end() || index >= static_cast<int>(basematDict.at(pid).size())) {
-    		std::cerr << "Error: Invalid basemat id or index in multi-property layer." << std::endl;
-    		return ErrorCode::OTHER;
-	    }
-            PixelColor color = basematDict[pid][index];
-            LOG_DEBUG(this->debug, "and the color is " << color);
-            colorsToBlend.push_back(color);
+            auto itb = basematDict.find(pid);
+            if (itb == basematDict.end() || index < 0 || index >= static_cast<int>(itb->second.size())) {
+                std::cerr << "Error: Invalid basemat id or index in multi-property layer." << std::endl;
+                return ErrorCode::OTHER;
+            }
+            colorsToBlend.push_back(itb->second[index]);
         } else if (multiTypes[i] == MultiType::TEXTURE) {
-            LOG_DEBUG(this->debug, "For group " << pid << " it's a texture");
-            TextureGroupData textureInfo = texture2dgroupDict[pid];
-            // Above the first layer, tilestyle "none" is transparent outside the image, so sample that copy.
-            if (i > 0 && textureInfo.noneTexturePath.isstring()) {
-                textureInfo.texturePath = textureInfo.noneTexturePath;
+            auto itt = texture2dgroupDict.find(pid);
+            if (itt == texture2dgroupDict.end()) {
+                std::cerr << "Error: Invalid texture group id in multi-property layer." << std::endl;
+                return ErrorCode::OTHER;
             }
             PixelColor color;
-            UT_StringHolder texturePath = textureInfo.texturePath;
-            std::vector<UT_Vector2> coords = textureInfo.coords;
-            LOG_DEBUG(this->debug, "and we have texture info " << textureInfo);
-            if (colorFromTexture(textureInfo, index, color) != ErrorCode::SUCCESS) {
+            ErrorCode err;
+            // Above the first layer, tilestyle "none" is transparent outside the image, so sample that copy.
+            if (i > 0 && itt->second.noneTexturePath.isstring()) {
+                TextureGroupData noneInfo = itt->second;
+                noneInfo.texturePath = noneInfo.noneTexturePath;
+                err = colorFromTexture(noneInfo, index, color);
+            } else {
+                err = colorFromTexture(itt->second, index, color);
+            }
+            if (err != ErrorCode::SUCCESS) {
                 std::cerr << "Error: Could not get color from texture pixel" << std::endl;
                 return ErrorCode::OTHER;
             }
@@ -5094,6 +5099,10 @@ SOP_Read3mf::colorFromMulti(const MultiData &multiData, int pindex, PixelColor &
     }
 
     LOG_DEBUG(this->debug, "Ending with blendColors of ");
+    if (colorsToBlend.empty()) {
+        std::cerr << "Error: A multiproperties group has no layers to blend." << std::endl;
+        return ErrorCode::BAD_3MF;
+    }
     if (colorsToBlend.size() < 2) {
         std::cerr << "Error: there weren't enough layers of colors to blend them." << std::endl;
     }
@@ -5766,7 +5775,6 @@ SOP_Read3mf::handleTriangles(XMLElement* element, int& numTriangles, const int o
     // XXXXXXXX
 
     UT_Map<PointKey, GA_Offset> localPointDict;
-    TriangleState triangleState;
 
     tinyxml2::XMLElement* descendant = element->FirstChildElement();
     LOG_DEBUG(false, "got next descendent element");
@@ -5776,7 +5784,7 @@ SOP_Read3mf::handleTriangles(XMLElement* element, int& numTriangles, const int o
         LOG_DEBUG(false, "     Got tagname " << tag_name);
         if (tag_name == "triangle") {
             if (handleTriangle(descendant, numTriangles, objID, objGdp, localPointDict, obj_h, Cd_h, alpha_h, UV_h,
-                material_h, override_h, triangleState) != ErrorCode::SUCCESS) {
+                material_h, override_h) != ErrorCode::SUCCESS) {
                 std::cerr << "Error: Unable to handle a triangle for object ID " << objID << "." << std::endl;
                 return ErrorCode::BAD_3MF;
             }
@@ -5818,12 +5826,11 @@ SOP_Read3mf::handleTriangles(XMLElement* element, int& numTriangles, const int o
 SOP_Read3mf::ErrorCode
 SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int objID, GU_Detail* objGdp,
     UT_Map<PointKey, GA_Offset>& pointDict, GA_RWHandleID& obj_h, GA_RWHandleV3& Cd_h, GA_RWHandleF& alpha_h,
-    GA_RWHandleV2& UV_h, GA_RWHandleS& material_h, GA_RWHandleS& override_h, TriangleState& triangleState) {
+    GA_RWHandleV2& UV_h, GA_RWHandleS& material_h, GA_RWHandleS& override_h) {
 
     LOG_DEBUG(this->debug, "Entering handleTriangle");
     LOG_DEBUG(false, "We currently have " << objGdp->getNumPoints() << " points, "
         << objGdp->getNumVertices() << " vertices, and " << objGdp->getNumPrimitives() << " prims");
-    LOG_DEBUG(this->debug, "Upon entry, we have triangleState " << triangleState);
 
     // For each vertex on the triangle, set up its index into the list of vertices in the 3mf file.
     // This can be confusing, since the 3mf format numbers the vertices from 1 rather than 0.
@@ -5962,165 +5969,63 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
     if (!this->baseMaterialDict.empty()) {
         this->setBaseMaterialAttrs(element, objID, objGdp, primOff);
     }
+    int pid = -1; // The pid on the triangle in the 3mf file, if it has one
+    int groupID;  // The colorgroup, texture2dgroup, etc. the triangle uses: its pid, or else its object's default
+    bool opaque;  // First layers of multiproperties must be opaque
 
-    int pid = -1; // This will be the actual value found for the groupid on the triangle in the 3mf file
-    int groupID; // The index for a colorgroup, texture2dgroup, etc. -- if pid not set, this will be set to the default
-    bool opaque; // First layers of multiproperties and almost all regular textures will need to be opaque
-
-    tinyxml2::XMLError result_pid = element->QueryIntAttribute("pid", &pid);
-    if (result_pid != tinyxml2::XML_SUCCESS) {
-        // A groupID just overrides the object default color's groupID, so when missing a pid, use that.
-        groupID = objectDict[objID]->defaultColorGroup; // Yup, we have to use the default group id.
-        LOG_DEBUG(false, "No id for color or texture group so using default");
-    } else {  
+    const ObjectData* object = this->objectDict[objID];
+    if (element->QueryIntAttribute("pid", &pid) != tinyxml2::XML_SUCCESS) {
+        groupID = object->defaultColorGroup; // No pid, so the object's default group (-1 if it has none)
+    } else {
         groupID = pid;
-        LOG_DEBUG(false, "Triangle has pid on it, use that: " << pid);
     }
-    LOG_DEBUG(false, "We have pid " << pid);
-    LOG_DEBUG(false, "We have groupID " << groupID);
+    LOG_DEBUG(false, "We have pid " << pid << " and groupID " << groupID);
 
-    if (triangleState.caching && (triangleState.pid != pid || triangleState.groupID != groupID)) {
-        // Something has changed since the last triangle, so we can't use our cache.
-        triangleState.clear();
-        triangleState.caching = false;
-    }
+    // The triangle's default color, in case it's needed
+    PixelColor defaultColor = object->defaultColor;
 
-    // Assign default values for the data structures used in the operations below. 
-    // Set up the triangle default color in case it is needed.
-    PixelColor defaultColor = this->objectDict[objID]->defaultColor;
-    LOG_DEBUG(false, "Got default color of " << defaultColor << " from object " << objID);
-
-    PixelColor color = defaultColor;
+    // What kind of group the triangle uses. These are looked up for each triangle: a hash lookup or two, which is
+    // small next to parsing the triangle's XML. Work that's the same for every triangle of a texture group (its
+    // opaque copy, its shaders) is done once, the first time the group is used (prepareTextureGroup()). The
+    // pointers point into the dictionaries, whose entries stay put while triangles are read.
     bool useTexture = false;
     bool useMulti = false;
     bool useBase = false;
-    std::vector<PixelColor>* colorArray = nullptr;    // An array of colors in a color group
-    std::vector<UT_Vector2>* coordArray = nullptr;   // An array of coordinates for a texture
-    //UT_String* texturePath = nullptr; // Path to the texture. // We no longer use a free variable for this -- just triangleState
-    std::vector<PixelColor>* basematArray = nullptr;  // An array of base material colors for a basematerial group
-    std::vector<int>* multiPids = nullptr; // The pids per layer of a multiproperty
-    std::vector<MultiType>* multiTypes = nullptr; // The type of each layer of a multiproperty
-    std::vector<std::vector<int>>* multiPindices = nullptr; // The list of pindices for each layer (indices into colors or coordinates)
-    std::vector<UT_StringHolder>* multiShaders = nullptr; // The list of shaders for each layer of a multiproperty
-    std::vector<AttrQuad>* attrHandles = nullptr; // We need at least one attribute handle per multiproperty layer
-    UT_StringHolder lastShader; // Last shader in the stack -- the one we'll use for the materail
+    const std::vector<PixelColor>* colorArray = nullptr;    // The colors of a color group
+    const std::vector<UT_Vector2>* coordArray = nullptr;    // The uv coordinates of a texture group
+    const std::vector<PixelColor>* basematArray = nullptr;  // The display colors of a base materials group
+    TextureGroupData* textureData = nullptr;                // A texture group, for a plain (not multi) texture
+    MultiData* multiData = nullptr;                         // A multiproperties group
 
-    if (triangleState.caching) { // Use the same arrays as last time
-        LOG_DEBUG(this->debug, "We are caching");
-        coordArray = triangleState.coordArray;
-        colorArray = triangleState.colorArray;
-        basematArray = triangleState.basematArray;
-        multiPids = triangleState.multiPids;
-        multiTypes = triangleState.multiTypes;
-        multiPindices = triangleState.multiPindices;
-        multiShaders = triangleState.multiShaders;
-        attrHandles = triangleState.attrHandles;
-        lastShader = triangleState.lastShader;
-        // We only use texturePath straight from triangleState.texturePath, and not as a separate variable
-        LOG_DEBUG(this->debug, "Our last shader is still " << lastShader);
-        if (coordArray) {
-            useTexture = true;
-        } else if (colorArray) {
-            // We're using color
-        } else if (basematArray) {
-            useBase = true;
-        } else if (multiPids) {
-            useMulti = true;
-        }
-    } else { // We're not caching, so either it's our first time for this object or something changed -- set it up again
-        // What kind of color/texture does this triangle have if any?
-        LOG_DEBUG(this->debug, "We are not caching");
-        triangleState.groupID = groupID;
-        triangleState.pid = pid;
-        triangleState.caching = true;
-
-        auto itc = this->colorDict.find(groupID);
-        auto itb = this->basematDict.find(groupID);
+    if (groupID != -1) {
         auto itt = this->texture2dgroupDict.find(groupID);
-        auto itm = this->multiDict.find(groupID);
-
-        // Set the appropriate data structures depending on whether it's color/basematerial/texture/multiproperty.
-        if (itt != this->texture2dgroupDict.end()) { // Pick which texture2dgroup to use for the triangle
-            coordArray = &(itt->second.coords);
-            triangleState.coordArray = coordArray;
-            opaque = true; // Regular non-multi textures should be opaque
-            LOG_DEBUG(this->debug, "Size of coordArray is at first " << coordArray->size());
-            triangleState.originalTexId = itt->second.originalTexId;
-            LOG_DEBUG(this->debug, "originalTexId = " << triangleState.originalTexId);
-            if (!coordArray->size()) {
+        if (itt != this->texture2dgroupDict.end()) {
+            textureData = &itt->second;
+            if (textureData->coords.empty()) {
                 std::cerr << "Error: Array of uv coordinates for this texture group has size 0" << std::endl;
                 return ErrorCode::OTHER;
             }
-            for (int i = 0; i < coordArray->size(); ++i) {
-                LOG_DEBUG(this->debug, "Coordarray of " << i << " is " << (*coordArray)[i][0] << ", " << (*coordArray)[i][1]);
+            if (this->prepareTextureGroup(groupID, *textureData) != ErrorCode::SUCCESS) {
+                return ErrorCode::OTHER;
             }
-    
-            triangleState.texturePath = &(itt->second.texturePath);
-            if (triangleState.texturePath) {
-                std::string newPath;
-                if (makeOpaqueTexture(groupID, triangleState.texturePath->buffer(), newPath) != ErrorCode::SUCCESS) {
-                    std::cerr << "Error: Unable to make opaque texture" << std::endl;
-                    return ErrorCode::OTHER;
-                }
-                triangleState.cachedJson = "{\"basecolor_useTexture\":1, \"basecolor_texture\":\"" + 
-                std::string(newPath) + "\"}";
-                if (!this->overrideShader) {
-                    UT_String shaderPath(shaderDict[triangleState.originalTexId].c_str());
-                    UT_String opaqueShaderPath(opaqueShaderDict[triangleState.originalTexId].c_str());
-                    OP_Node* shaderNode = OPgetDirector()->findNode(shaderPath);
-                    OP_Node* opaqueShaderNode = OPgetDirector()->findNode(opaqueShaderPath);
-                    if (!shaderNode) {
-                        std::cerr << "Error: Cannot find shader node we already made." << std::endl;
-                        return ErrorCode::OTHER;
-                    }
-                    if (!opaqueShaderNode) {
-                        std::cerr << "Error: Cannot find opaque shader node we already made." << std::endl;
-                        return ErrorCode::OTHER;
-                    }
-                    shaderNode->setString(triangleState.texturePath->buffer(), CH_STRING_LITERAL, "basecolor_texture", 0, 0.0f);
-                    opaqueShaderNode->setString(newPath, CH_STRING_LITERAL, "basecolor_texture", 0, 0.0f);
-                }
-            }
-            LOG_DEBUG(this->debug, "We got texture with path ptr " << triangleState.texturePath);
+            coordArray = &textureData->coords;
             useTexture = true;
-        } else if (itc != colorDict.end()) {
-            colorArray = &(itc->second);
-            triangleState.colorArray = colorArray;
-            LOG_DEBUG(this->debug, "We got color ");
-        } else if (itb != basematDict.end()) {
-            basematArray = &(itb->second);
-            triangleState.basematArray = basematArray;
-            LOG_DEBUG(this->debug, "We got basemat ");
+        } else if (auto itc = this->colorDict.find(groupID); itc != this->colorDict.end()) {
+            colorArray = &itc->second;
+        } else if (auto itb = this->basematDict.find(groupID); itb != this->basematDict.end()) {
+            basematArray = &itb->second;
             useBase = true;
-        } else if (itm != multiDict.end()) {
-            multiPids = &(itm->second.multiPids);
-            triangleState.multiPids = multiPids;
-            multiTypes = &(itm->second.multiTypes);
-            triangleState.multiTypes = multiTypes;
-            multiPindices = &(itm->second.multiPindices);
-            triangleState.multiPindices = multiPindices;
-            multiShaders = &(itm->second.multiShaders);
-            LOG_DEBUG(this->debug, "Set multiShaders to " << multiShaders);
-            triangleState.multiShaders = multiShaders;
-            attrHandles = &(itm->second.attrHandles);
-            triangleState.attrHandles = attrHandles;
-            triangleState.lastShader = itm->second.lastShader;
-            lastShader = triangleState.lastShader;
-            opaque = false;
-
-            LOG_DEBUG(this->debug, "The multiDict entry is currently " << itm->second);
-            LOG_DEBUG(this->debug, "We got multi with lastShader " << triangleState.lastShader);
-            LOG_DEBUG(this->debug, "Our current handles are " << *(triangleState.attrHandles));
+        } else if (auto itm = this->multiDict.find(groupID); itm != this->multiDict.end()) {
+            multiData = &itm->second;
             useMulti = true;
-        } else if (groupID != -1) { // We were reset by something, but it's not something we recognize
+        } else {
             LOG_DEBUG(this->debug, "Warning: A triangle has an unknown property: " << groupID << " -- assigning default color");
             groupID = -1; // Just use the default color, below.
-        } // Otherwise there's nothing, so we leave groupID at -1 so we get the default color
+        }
     }
 
-    // If we still haven't found a colorgroup/texture2dgroup or whatever, then force us to use 
+    // If we still haven't found a colorgroup/texture2dgroup or whatever, then force us to use color
     if (groupID == -1) {
-        // Force us to use color on the triangle.
         useTexture = false;
         useMulti = false;
         LOG_DEBUG(false, "Setting texture and multi to false, since we're using default object color");
@@ -6181,75 +6086,90 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
     // Here we choose the multiproperty to use via the groupID (pid) and pick out the entry in that multiproperty
     // to use via the pindex. That line tells us what to do per layer. We cycle through those layers. If it's a color
     // we use it to set the basecolor on that layer's shader via that layer's shader's color attributes. Likewise
-    // if it's a basematerial (XXXX I need to check the constraints on base materials). If it's a texture we use
-    // the uvcoords for the texture entry as the uv attributes for that layer's texture shader.
+    // if it's a basematerial. If it's a texture we use the uvcoords for the texture entry as the uv attributes for
+    // that layer's texture shader.
     //
     if (useMulti) {
         LOG_DEBUG(this->debug, "It's multi");
-        // std::cerr << "Warning: We currently do not handle multi-properties on individual mesh triangles." << std::endl;
-        // XXX The python seems to exit at this point, but I'm not sure about that.
-        // LOG_DEBUG(this->debug, "Leaving triangle");
-        // return ErrorCode::SUCCESS;
-
-        if (!multiPids) {
-            std::cerr << "Error: Required multiproperty list is null" << std::endl;
+        if (!multiData) {
+            std::cerr << "Error: Required multiproperty group is missing" << std::endl;
             return ErrorCode::OTHER;
         }
-        for (exint i = 0; i < multiPids->size(); ++i) {
+        const std::vector<int>& multiPids = multiData->multiPids;
+        const std::vector<MultiType>& multiTypes = multiData->multiTypes;
+        const std::vector<std::vector<int>>& multiPindices = multiData->multiPindices;
+        std::vector<AttrQuad>& attrHandles = multiData->attrHandles;
+
+        // Each corner's pindex picks an entry (an <m:multi>) of the group
+        const int entries = static_cast<int>(multiPindices.size());
+        if (p1 < 0 || p1 >= entries || p2 < 0 || p2 >= entries || p3 < 0 || p3 >= entries) {
+            std::string msg = "A triangle of object " + std::to_string(objID) + " uses entries "
+                + std::to_string(p1) + ", " + std::to_string(p2) + " and " + std::to_string(p3)
+                + " of multiproperties group " + std::to_string(groupID) + ", which has "
+                + std::to_string(entries) + " entries, so the file is invalid.";
+            std::cerr << "Error: " << msg << std::endl;
+            this->addError(SOP_MESSAGE, msg.c_str());
+            return ErrorCode::BAD_3MF;
+        }
+
+        for (size_t i = 0; i < multiPids.size(); ++i) {
             LOG_DEBUG(this->debug, "Multi cycle " << i);
-            opaque = (i == 0) ? true : false; // First layers must be opaque
-            if ((*multiTypes)[i] == MultiType::COLOR) {
-                if (!(*attrHandles)[i].Cd_h.isValid()) {
+            opaque = (i == 0); // First layers must be opaque
+            if (multiTypes[i] == MultiType::COLOR) {
+                if (!attrHandles[i].Cd_h.isValid()) {
                     std::cerr << "Error: The multiproperty color attribute handle is not valid" << std::endl;
                     return ErrorCode::OTHER;
                 }
-                if (!(*attrHandles)[i].alpha_h.isValid()) {
+                if (!attrHandles[i].alpha_h.isValid()) {
                    std::cerr << "Error: The multiproperty alpha attribute handle is not valid" << std::endl;
                    return ErrorCode::OTHER;
                 }
-                // Get the color array for the ith layer of the multiproperties
-                // We know it's valid since we would already have had to process the colorgroup
                 // Our p values here are for the indices into the multiproperty array. But to set the colors
-                // we need the indices in the colorArray. 
-                int c1 = (*multiPindices)[p1][i];
-                int c2 = (*multiPindices)[p2][i];
-                int c3 = (*multiPindices)[p3][i];
-                
-                colorArray = &(this->colorDict[(*multiPids)[i]]);
+                // we need the indices in the colorArray.
+                int c1 = multiPindices[p1][i];
+                int c2 = multiPindices[p2][i];
+                int c3 = multiPindices[p3][i];
+
+                colorArray = &(this->colorDict[multiPids[i]]);
                 if (setColorAttrs(objGdp, groupID, defaultColor, colorArray, opaque, useBase, basematArray, poly, c1, c2, c3,
-                    (*attrHandles)[i].Cd_h, (*attrHandles)[i].alpha_h) != ErrorCode::SUCCESS) {
+                    attrHandles[i].Cd_h, attrHandles[i].alpha_h) != ErrorCode::SUCCESS) {
                     std::cerr << "Error: Unable to set multi color attributes on triangle " << " for object id " << objID << std::endl;
                     return ErrorCode::OTHER;
                 }
                 LOG_DEBUG(this->debug, "color cycle");
-            } else if ((*multiTypes)[i] == MultiType::BASE) {  
-                if (!(*attrHandles)[i].Cd_h.isValid()) {
+            } else if (multiTypes[i] == MultiType::BASE) {
+                if (!attrHandles[i].Cd_h.isValid()) {
                     std::cerr << "Error: The multiproperty basematerial attribute handle is not valid" << std::endl;
                     return ErrorCode::OTHER;
                 }
-                if (!(*attrHandles)[i].alpha_h.isValid()) {
+                if (!attrHandles[i].alpha_h.isValid()) {
                    std::cerr << "Error: The multiproperty alpha attribute handle is not valid" << std::endl;
                    return ErrorCode::OTHER;
                 }
-                // Get the basemat array for the ith layer of the multiproperties
-                // We know it's valid since we would already have had to process the basematerial groups.
-                basematArray = &(this->basematDict[(*multiPids)[i]]);
-                // XXX setting opaque to 0 in this call, but I'm not sure what I'm really supposed to do
+                // The basemat array for the ith layer. We know it's valid since we would already have had to process
+                // the basematerial groups.
+                basematArray = &(this->basematDict[multiPids[i]]);
                 if (setColorAttrs(objGdp, groupID, defaultColor, colorArray, true, useBase, basematArray, poly, p1, p2, p3,
-                    (*attrHandles)[i].Cd_h, (*attrHandles)[i].alpha_h) != ErrorCode::SUCCESS) {
+                    attrHandles[i].Cd_h, attrHandles[i].alpha_h) != ErrorCode::SUCCESS) {
                     std::cerr << "Error: Unable to set multi base color attributes on triangle " << " for object id " << objID << std::endl;
                     return ErrorCode::OTHER;
                 }
                 LOG_DEBUG(this->debug, "base cycle");
-            } else if ((*multiTypes)[i] == MultiType::TEXTURE) {
+            } else if (multiTypes[i] == MultiType::TEXTURE) {
 
-                if (!(*attrHandles)[i].UV_h.isValid()) {
+                if (!attrHandles[i].UV_h.isValid()) {
                     std::cerr << "Error: The multiproperty uv attribute handle is not valid" << std::endl;
                     return ErrorCode::OTHER;
                 }
-                coordArray = &(this->texture2dgroupDict[(*multiPids)[i]].coords);   // An array of coordinates for a texture
+                auto itLayer = this->texture2dgroupDict.find(multiPids[i]);
+                if (itLayer == this->texture2dgroupDict.end()) {
+                    std::cerr << "Error: A multiproperty texture layer's texture group is missing" << std::endl;
+                    return ErrorCode::OTHER;
+                }
+                const TextureGroupData& layerTexture = itLayer->second;
+                coordArray = &layerTexture.coords;   // An array of coordinates for a texture
                 LOG_DEBUG(this->debug, "For layer " << i << " got coordArray " << *(coordArray));
-                GA_RWHandleS texture_h = (*attrHandles)[i].texture_h;
+                GA_RWHandleS texture_h = attrHandles[i].texture_h;
                 // texture_h sanity checks
                 if (!texture_h.isValid()) {
                     std::cerr << "texture attribute handle is no longer valid" << std::endl;
@@ -6261,50 +6181,39 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
                     return ErrorCode::OTHER;
                 }
 
-		int t1 = (*multiPindices)[p1][i];
-		int t2 = (*multiPindices)[p2][i];
-		int t3 = (*multiPindices)[p3][i];
-		if (setTextureAttrs(objGdp, groupID, coordArray, poly, t1, t2, t3, (*attrHandles)[i].UV_h) != ErrorCode::SUCCESS) {
+                int t1 = multiPindices[p1][i];
+                int t2 = multiPindices[p2][i];
+                int t3 = multiPindices[p3][i];
+                if (setTextureAttrs(objGdp, groupID, coordArray, poly, t1, t2, t3, attrHandles[i].UV_h) != ErrorCode::SUCCESS) {
                     std::cerr << "Error: Unable to set multi texture attributes on triangle " << " for object id " << objID << std::endl;
                     return ErrorCode::OTHER;
                 }
                 LOG_DEBUG(this->debug, "Back from setTextureAttrs in multi section");
-                // Get the path for the texture this multi layer uses
-                UT_StringHolder multiTexturePath = this->texture2dgroupDict[(*multiPids)[i]].texturePath;
-                // Above the first layer, tilestyle "none" is transparent outside the image, so use that copy.
-                if (i > 0 && this->texture2dgroupDict[(*multiPids)[i]].noneTexturePath.isstring()) {
-                    multiTexturePath = this->texture2dgroupDict[(*multiPids)[i]].noneTexturePath;
-                }
-                triangleState.texturePath = &multiTexturePath;
+                // The texture this layer uses. Above the first layer, tilestyle "none" is transparent outside the
+                // image, so use that copy.
+                const UT_StringHolder& multiTexturePath = (i > 0 && layerTexture.noneTexturePath.isstring())
+                    ? layerTexture.noneTexturePath : layerTexture.texturePath;
 
                 if (opaque) {
-                    if (triangleState.texturePath) {
-                        std::string opaqueTexturePath;
-                        LOG_DEBUG(this->debug, "Calling makeOpaqueTexture with triangleState " << triangleState);
-                        // The opaque copy is cached per texture group, so key it by this layer's texture group
-                        // ((*multiPids)[i]). (Indexing with the triangle's pid read past the end of the layer list,
-                        // so two multiproperties groups could end up sharing one base texture.)
-                        if (makeOpaqueTexture((*multiPids)[i], triangleState.texturePath ? triangleState.texturePath->buffer() : "", opaqueTexturePath)
-                            != ErrorCode::SUCCESS) {
-                            std::cerr << "Error: Unable to make opaque texture" << std::endl;
-                            return ErrorCode::OTHER;
-                        }
-                        LOG_DEBUG(this->debug, "Got back opaque path " << opaqueTexturePath);
-                        multiDict[groupID].opaqueTexturePath = opaqueTexturePath;
-                        texture_h.set(primOff, opaqueTexturePath);
-                    } else {
-                        std::cerr << "Error: trying to make an opaque texture from a null texture" << std::endl;
+                    std::string opaqueTexturePath;
+                    // The opaque copy is cached per texture group, so key it by this layer's texture group
+                    // (multiPids[i]), not the triangle's pid.
+                    if (makeOpaqueTexture(multiPids[i], multiTexturePath.toStdString(), opaqueTexturePath)
+                        != ErrorCode::SUCCESS) {
+                        std::cerr << "Error: Unable to make opaque texture" << std::endl;
                         return ErrorCode::OTHER;
                     }
+                    LOG_DEBUG(this->debug, "Got back opaque path " << opaqueTexturePath);
+                    multiData->opaqueTexturePath = opaqueTexturePath;
+                    texture_h.set(primOff, opaqueTexturePath);
                 } else {
                     LOG_DEBUG(this->debug, "Not using opaque texture");
-                    texture_h.set(primOff, multiTexturePath.buffer());
+                    texture_h.set(primOff, multiTexturePath);
                 }
 
-                printMap(multiDict, "multiDict", this->debug);
                 LOG_DEBUG(this->debug, "texture cycle");
             } else {
-                std::string msg = unsupportedLayerMessage(this->compositeIds, groupID, (*multiPids)[i]);
+                std::string msg = unsupportedLayerMessage(this->compositeIds, groupID, multiPids[i]);
                 std::cerr << "Error: " << msg << std::endl;
                 this->addError(SOP_MESSAGE, msg.c_str());
                 return ErrorCode::OTHER;
@@ -6314,28 +6223,24 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
         // is for a plain colorgroup, and Save3mf writes it back. (Over a base material, a fully opaque color is
         // that color.) Not where a layer is a texture: one color per corner would lose its detail, and the texture
         // comes back through its own layer attributes.
-        if (std::find(multiTypes->begin(), multiTypes->end(), MultiType::TEXTURE) == multiTypes->end()) {
-            auto itm = this->multiDict.find(groupID);
-            if (itm != this->multiDict.end()) {
-                std::vector<PixelColor> blended(3);
-                const int corners[3] = {p1, p2, p3};
-                bool ok = true;
-                for (int k = 0; k < 3 && ok; ++k) {
-                    ok = corners[k] >= 0 && corners[k] < static_cast<int>(itm->second.multiPindices.size())
-                         && colorFromMulti(itm->second, corners[k], blended[k]) == ErrorCode::SUCCESS;
-                }
-                if (ok && setColorAttrs(objGdp, groupID, defaultColor, &blended, true, false, nullptr, poly, 0, 1, 2,
-                                        Cd_h, alpha_h) != ErrorCode::SUCCESS) {
-                    std::cerr << "Error: Unable to set the blended color on a triangle for object id " << objID << std::endl;
-                    return ErrorCode::OTHER;
-                }
+        if (std::find(multiTypes.begin(), multiTypes.end(), MultiType::TEXTURE) == multiTypes.end()) {
+            std::vector<PixelColor> blended(3);
+            const int corners[3] = {p1, p2, p3};
+            bool ok = true;
+            for (int k = 0; k < 3 && ok; ++k) {
+                ok = colorFromMulti(*multiData, corners[k], blended[k]) == ErrorCode::SUCCESS;
+            }
+            if (ok && setColorAttrs(objGdp, groupID, defaultColor, &blended, true, false, nullptr, poly, 0, 1, 2,
+                                    Cd_h, alpha_h) != ErrorCode::SUCCESS) {
+                std::cerr << "Error: Unable to set the blended color on a triangle for object id " << objID << std::endl;
+                return ErrorCode::OTHER;
             }
         }
         // Set the shader to use
         if (material_h.isValid()) {
-            material_h.set(primOff, lastShader);
+            material_h.set(primOff, multiData->lastShader);
         }
-        LOG_DEBUG(this->debug, "Setting materialpath to " << lastShader);
+        LOG_DEBUG(this->debug, "Setting materialpath to " << multiData->lastShader);
 
         LOG_DEBUG(this->debug, "Exiting handleTriangle");
         return ErrorCode::SUCCESS;
@@ -6349,28 +6254,14 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
     LOG_DEBUG(this->debug, "Entering texture section we have p1 "<< p1 << ", p2 " << p2 << ", p3 " << p3
         << " and default color " << defaultColor);
 
-    /* I'm not sure I need this
-    if (p1 == -1) {
-        // Assign default object property: ToDo XXX
-        ;
-    }
-    if (p2 == -1) {
-        p2 = p1;
-    }
-    if (p3 == -1) {
-        p3 = p1;
-    }
-    */
-
-    LOG_DEBUG(this->debug, "coordArray size is " << coordArray->size());
-
     // coordArray contains the uvs
-    if (!coordArray) {
+    if (!coordArray || !textureData) {
         std::cerr << "Error: Our array of uv coordinates is null but mustn't be, since we have a texture." << std::endl;
         return ErrorCode::OTHER;
     }
 
-    // makeOpaqueTexture will already have been called since this is a regular texture and not a multiproperty texture
+    // prepareTextureGroup() has already made the opaque texture, since this is a regular texture and not a
+    // multiproperty texture
     if (setTextureAttrs(objGdp, groupID, coordArray, poly, p1, p2, p3, UV_h) != ErrorCode::SUCCESS) {
         std::cerr << "Error: Unable to set multi texture attributes on triangle " << " for object id " << objID << std::endl;
         return ErrorCode::OTHER;
@@ -6381,21 +6272,12 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
         LOG_DEBUG(this->debug, "Setting materialpath to " << this->shaderPath);
     }
     if (!this->overrideShader && material_h.isValid()) {
-        UT_String shaderPath(shaderDict[triangleState.originalTexId].c_str());
-        UT_String opaqueShaderPath(opaqueShaderDict[triangleState.originalTexId].c_str());
-        material_h.set(primOff, opaqueShaderPath);
-        // XXXX Will we ever use the regular texture here if we're just doing a texture?
-        LOG_DEBUG(this->debug, "Setting materialpath to " << opaqueShaderPath);
+        material_h.set(primOff, textureData->opaqueShaderPath);
+        LOG_DEBUG(this->debug, "Setting materialpath to " << textureData->opaqueShaderPath);
     }
 
-    LOG_DEBUG(this->debug, "Before texturegroup thing.");
-
-    // Check if we really have a texturePath. If not I'm throwing an error, but we might want instead just
-    // to continue and have no texture. If so, use this commented out line. XXXXX
-    //const char* rawPath = (triangleState.texturePath) ? triangleState.texturePath->buffer() : "";
-
-    if (this->overrideShader && !triangleState.cachedJson.empty()) {
-        override_h.set(primOff, triangleState.cachedJson.c_str());
+    if (this->overrideShader && !textureData->overrideJson.empty()) {
+        override_h.set(primOff, textureData->overrideJson.c_str());
     } else if (this->overrideShader){     // XXXX Maybe I should just let this go with no texture instead of returning an error.
         std::cerr << "Error: Unable to set texture on the part." << std::endl;
         return ErrorCode::OTHER;
@@ -6408,6 +6290,50 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
 
     return ErrorCode::SUCCESS;
 }
+
+
+//
+// The work a plain (not multiproperties) texture group needs once, done the first time one of its triangles is read
+// rather than for every triangle: an opaque copy of its texture (plain textures are opaque), the Shader Override
+// value pointing at it, and the paths on the texture's shader and opaque shader. Triangles then only look these up.
+//
+SOP_Read3mf::ErrorCode
+SOP_Read3mf::prepareTextureGroup(int groupID, TextureGroupData& data) {
+    if (data.prepared) {
+        return ErrorCode::SUCCESS;
+    }
+    LOG_DEBUG(this->debug, "Preparing texture group " << groupID << " (texture " << data.originalTexId << ")");
+
+    std::string newPath;
+    if (makeOpaqueTexture(groupID, data.texturePath.toStdString(), newPath) != ErrorCode::SUCCESS) {
+        std::cerr << "Error: Unable to make opaque texture" << std::endl;
+        return ErrorCode::OTHER;
+    }
+    data.overrideJson = "{\"basecolor_useTexture\":1, \"basecolor_texture\":\"" + newPath + "\"}";
+
+    if (!this->overrideShader) {
+        auto its = this->shaderDict.find(data.originalTexId);
+        auto ito = this->opaqueShaderDict.find(data.originalTexId);
+        OP_Node* shaderNode = (its != this->shaderDict.end()) ? OPgetDirector()->findNode(its->second.c_str()) : nullptr;
+        OP_Node* opaqueShaderNode = (ito != this->opaqueShaderDict.end())
+            ? OPgetDirector()->findNode(ito->second.c_str()) : nullptr;
+        if (!shaderNode) {
+            std::cerr << "Error: Cannot find shader node we already made." << std::endl;
+            return ErrorCode::OTHER;
+        }
+        if (!opaqueShaderNode) {
+            std::cerr << "Error: Cannot find opaque shader node we already made." << std::endl;
+            return ErrorCode::OTHER;
+        }
+        shaderNode->setString(data.texturePath.buffer(), CH_STRING_LITERAL, "basecolor_texture", 0, 0.0f);
+        opaqueShaderNode->setString(newPath, CH_STRING_LITERAL, "basecolor_texture", 0, 0.0f);
+        data.opaqueShaderPath = ito->second;
+    }
+
+    data.prepared = true;
+    return ErrorCode::SUCCESS;
+}
+
 //
 // 3mf Volumetric Extension: read an <image3d>, a stack of PNG images (one per sheet), into image3dDict. Only the
 // stack's layout and the images' part names are kept here; a level set that uses it reads the images.

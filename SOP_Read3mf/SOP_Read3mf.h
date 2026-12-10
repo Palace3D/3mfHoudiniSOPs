@@ -351,67 +351,19 @@ namespace HDK_Sample {
             // there's no such copy.
             UT_StringHolder noneTexturePath;
             std::vector<UT_Vector2> coords;
-            int originalTexId; // Useful for debugging, but not kept up-to-date in TriangleState!
+            int originalTexId = -1; // The texid of the <m:texture2d> the group uses (shaderDict's key)
+            // For a plain (not multiproperties) texture, set once by prepareTextureGroup() the first time one of the
+            // group's triangles is read: the Shader Override value, and the opaque shader's path
+            bool prepared = false;
+            std::string overrideJson;
+            UT_StringHolder opaqueShaderPath;
 
             // Overload for TextureGroupData
             friend std::ostream& operator<<(std::ostream& os, const TextureGroupData& data) {
                 os << "{Path: " << data.texturePath 
                    << ", Opaque Path: " << data.opaquePath
                    << ", Coords Count: " << data.coords.size() 
-                   << ", OrigID: " << data.originalTexId << "}"; // Warning: not kept valid in TriangleState!
-                return os;
-            }
-        };
-
-        // State for cacahing information we'd like not to look up per triangle.
-        struct TriangleState {
-            bool caching = false;
-            int pid = -1;
-            int groupID = -1;
-            std::vector<PixelColor>* colorArray = nullptr;    // An array of colors in a color group
-            std::vector<UT_Vector2>* coordArray = nullptr;   // An array of coordinates for a texture
-            UT_StringHolder* texturePath = nullptr; // Path to the texture
-            std::vector<PixelColor>* basematArray = nullptr;  // An array of base material colors for a basematerial group
-            std::vector<int>* multiPids = nullptr; // The pids per layer of a multiproperty
-            std::vector<MultiType>* multiTypes = nullptr; // The type of each layer of a multiproperty
-            std::vector<std::vector<int>>* multiPindices = nullptr; // The list of pindices for each layer (indices into colors or coordinates)
-            std::vector<UT_StringHolder>* multiShaders = nullptr; // The list of shaders for each layer of a multiproperty
-            std::vector<AttrQuad>* attrHandles = nullptr; // We'll need at least one attr handle per layer
-            UT_StringHolder lastShader; // Full path of the last shader in the stack -- the one we'll use for the material
-            std::string cachedJson = "";
-            int originalTexId = -1;
-
-            void clear() {
-                caching = false;
-                pid = -1;
-                groupID = -1;
-                colorArray = nullptr;
-                coordArray = nullptr;
-                texturePath = nullptr;
-                basematArray = nullptr;
-                multiPids = nullptr;
-                multiTypes = nullptr;
-                multiPindices = nullptr;
-                multiShaders = nullptr;
-                attrHandles = nullptr;
-                originalTexId = -1;
-                cachedJson.clear();
-                lastShader.clear();
-            }
-
-            // Overload for TriangleState
-            friend std::ostream& operator<<(std::ostream& os, const TriangleState& data) {
-                os << "{Caching: " << data.caching 
-                   << ", pid: " << data.pid
-                   << ", groupID: " << data.groupID
-                   << ", texturePath: ";
-
-                if (data.texturePath) {
-                    os << data.texturePath->buffer();
-                } else {
-                    os << "NULL";
-                }
-                os << "}";
+                   << ", OrigID: " << data.originalTexId << "}";
                 return os;
             }
         };
@@ -687,7 +639,8 @@ namespace HDK_Sample {
         SOP_Read3mf::ErrorCode      handleTriangle(tinyxml2::XMLElement* element, int& numTriangles, const int objID,
             GU_Detail* objGdp, UT_Map<PointKey, GA_Offset>& pointDict, GA_RWHandleID& obj_h, GA_RWHandleV3& Cd_h,
             GA_RWHandleF& alpha_h, GA_RWHandleV2& UV_h, GA_RWHandleS& material_h,
-            GA_RWHandleS& override_h, TriangleState& triangleState);
+            GA_RWHandleS& override_h);
+        SOP_Read3mf::ErrorCode      prepareTextureGroup(int groupID, TextureGroupData& data);
         SOP_Read3mf::ErrorCode      clearData();
         PixelColor                  convertHexStringToPixelColor(const std::string& hex_string);
         SOP_Read3mf::ErrorCode      colorFromTexture(const TextureGroupData &textureData, int pindex, PixelColor& returnColor);

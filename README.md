@@ -290,7 +290,7 @@ did in the viewport. Texture images are not changed either way.
 
 **Exporter version.** `Save3mf` records the version of what it
 writes in each file's `Application` metadata. The current `Save3mf`
-writes `Houdini 3MF Export 4.0`. This number changes only when the
+writes `Houdini 3MF Export 4.1`. This number changes only when the
 contents of the files `Save3mf` writes change, so it is separate from
 the release number of the package: a release that only fixes other
 things keeps the same exporter version.
@@ -403,9 +403,19 @@ together as the parts they were.
 triangle (3mf base materials) from a string primitive attribute, by
 default `base_material`, with display colors from
 `base_displaycolor`. An object with one material names it once; a
-triangle with a color as well gets the color over its material. In an
+triangle with a color or texture as well gets it over its material. In an
 object with materials, every triangle needs one. `Read3mf` reads base
 materials back into the same attributes.
+
+**Layers.** A triangle can also have a stack of layers, such as a bar
+code texture over a color over its material, described with
+attributes: `layers` lists the kinds of layer bottom to top (`color`
+or `texture`, e.g. `color texture`), and `layer<k>_Cd`,
+`layer<k>_alpha`, `layer<k>_texture` and `layer<k>_uv` give each
+one's color, alpha, image file and uvs. `Save3mf` writes the stack as
+3mf multiproperties. The simple cases don't need layers: a color is
+`Cd`, and a texture is a Principled Shader's base color texture with
+`uv`. The `Save3mf` help has the details.
 
 With **Write Packed Primitives as Instances** on, `Save3mf` writes each distinct
 packed geometry once and places it with each packed primitive's
@@ -523,10 +533,9 @@ Figure 3-1), which both SOPs follow.
   volumes whose voxels aren't evenly spaced (such as frustum-shaped
   ones), stop the save with an error. Color, properties and materials
   aren't written for instanced (packed) objects, with a warning.
-- A triangle with both a base material and a file texture can't
-  currently be written; the save stops with an error.
-- Multiproperties with a texture layer, as `Read3mf` brings them in,
-  aren't currently written back as layers: their triangles are saved
-  with their `Cd`, which `Read3mf` doesn't set for them, so they come
-  out white. Multiproperties of colors and a base material are saved
-  back as they were read.
+- `Read3mf` doesn't currently set the `layers` attributes, so
+  multiproperties with a texture layer, as it brings them in, are
+  saved with their `Cd`, which `Read3mf` doesn't set for them, and
+  come out white. Multiproperties of colors and a base material are
+  saved back as they were read, and setting the `layers` attributes
+  yourself writes any stack.
