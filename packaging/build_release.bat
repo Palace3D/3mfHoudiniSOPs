@@ -28,25 +28,35 @@ rem   TRIPLET_X_Y  the vcpkg triplet for minizip and zlib. Static libraries
 rem                must be built by the same compiler as the plugin, or an
 rem                older one, so a version with its own TOOLSET also needs a
 rem                matching triplet; those live in packaging\triplets.
+rem   GENERATOR_X_Y  the Visual Studio to build with, as a CMake generator
+rem                name, or empty for the newest one installed. Needed where
+rem                that Visual Studio holds the TOOLSET and the newest doesn't
+rem                (CMake only looks in the one it builds with; vcpkg finds
+rem                the TOOLSET wherever it is).
 
 rem Houdini 22.0: accepts compilers 19.00 to 19.59. Uses Visual Studio's
 rem default compiler.
 set "HOUDINI_22_0=C:\Program Files\Side Effects Software\Houdini 22.0.508"
 set "TOOLSET_22_0="
 set "TRIPLET_22_0=x64-windows-static-md"
+set "GENERATOR_22_0="
 
 rem Houdini 21.0: built by SideFX with cl 19.42, and accepts compilers 19.00
 rem to 19.59, so Visual Studio's default compiler works, as for 22.0.
 set "HOUDINI_21_0=C:\Program Files\Side Effects Software\Houdini 21.0.792"
 set "TOOLSET_21_0="
 set "TRIPLET_21_0=x64-windows-static-md"
+set "GENERATOR_21_0="
 
 rem Houdini 20.5: built by SideFX with cl 19.35, so we use build tools 14.35
 rem (Visual Studio Installer: "MSVC v143 - VS 2022 C++ x64/x86 build tools
-rem (v14.35-17.5)").
+rem (v14.35-17.5)"), installed in Visual Studio 2022 or its Build Tools, so
+rem CMake builds with Visual Studio 2022 for it even where a newer one is
+rem installed.
 set "HOUDINI_20_5=C:\Program Files\Side Effects Software\Houdini 20.5.684"
 set "TOOLSET_20_5=v143,version=14.35"
 set "TRIPLET_20_5=x64-windows-static-md-v1435"
+set "GENERATOR_20_5=Visual Studio 17 2022"
 
 rem vcpkg folder (the one containing vcpkg.exe). If left empty, the
 rem VCPKG_ROOT environment variable is used.
@@ -82,11 +92,11 @@ if exist "%STAGE%" rmdir /s /q "%STAGE%"
 mkdir "%PKG%\help\nodes\sop"
 if errorlevel 1 goto :fail
 
-call :build_version 22.0 "%HOUDINI_22_0%" "%TOOLSET_22_0%" "%TRIPLET_22_0%"
+call :build_version 22.0 "%HOUDINI_22_0%" "%TOOLSET_22_0%" "%TRIPLET_22_0%" "%GENERATOR_22_0%"
 if errorlevel 1 goto :fail
-call :build_version 21.0 "%HOUDINI_21_0%" "%TOOLSET_21_0%" "%TRIPLET_21_0%"
+call :build_version 21.0 "%HOUDINI_21_0%" "%TOOLSET_21_0%" "%TRIPLET_21_0%" "%GENERATOR_21_0%"
 if errorlevel 1 goto :fail
-call :build_version 20.5 "%HOUDINI_20_5%" "%TOOLSET_20_5%" "%TRIPLET_20_5%"
+call :build_version 20.5 "%HOUDINI_20_5%" "%TOOLSET_20_5%" "%TRIPLET_20_5%" "%GENERATOR_20_5%"
 if errorlevel 1 goto :fail
 
 echo.
@@ -127,12 +137,14 @@ exit /b 1
 
 rem ---------------------------------------------------------------------------
 rem  :build_version <X.Y> "<Houdini install folder>" "<toolset or empty>" "<triplet>"
+rem                 "<generator or empty>"
 rem ---------------------------------------------------------------------------
 :build_version
 set "HVER=%~1"
 set "HPATH=%~2"
 set "HTOOLSET=%~3"
 set "TRIPLET=%~4"
+set "HGENERATOR=%~5"
 if "%HPATH%"=="" (
     echo.
     echo === Skipping Houdini %HVER%: no install path set ===
@@ -148,6 +160,8 @@ set "DSO=%PKG%\houdini%HVER%\dso"
 set "BUILDDIR=%ROOT%\build-%HVER%"
 set "TOOLSET_ARG="
 if not "%HTOOLSET%"=="" set "TOOLSET_ARG=-T %HTOOLSET%"
+set GENERATOR_ARG=
+if not "%HGENERATOR%"=="" set GENERATOR_ARG=-G "%HGENERATOR%"
 
 echo.
 echo === Houdini %HVER%: making sure vcpkg has static minizip and zlib [%TRIPLET%] ===
@@ -174,12 +188,12 @@ exit /b 0
 
 rem ---------------------------------------------------------------------------
 rem  :build_sop <SOP folder name>
-rem  Uses HVER, HFS, DSO, BUILDDIR, TOOLSET_ARG and TRIPLET.
+rem  Uses HVER, HFS, DSO, BUILDDIR, GENERATOR_ARG, TOOLSET_ARG and TRIPLET.
 rem ---------------------------------------------------------------------------
 :build_sop
 echo.
 echo === Houdini %HVER%: %1 ===
-cmake -S "%ROOT%\%1" -B "%BUILDDIR%\%1" -A x64 %TOOLSET_ARG% "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_DIR%\scripts\buildsystems\vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=%TRIPLET%" "-DPALACE3D_DSO_DIR=%DSO%"
+cmake -S "%ROOT%\%1" -B "%BUILDDIR%\%1" %GENERATOR_ARG% -A x64 %TOOLSET_ARG% "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_DIR%\scripts\buildsystems\vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=%TRIPLET%" "-DPALACE3D_DSO_DIR=%DSO%"
 if errorlevel 1 exit /b 1
 cmake --build "%BUILDDIR%\%1" --config Release
 if errorlevel 1 exit /b 1
