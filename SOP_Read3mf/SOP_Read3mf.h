@@ -111,6 +111,7 @@ namespace HDK_Sample {
         // kinds of the layers above it, e.g. "color texture"), and for each layer the image file that
         // layer<k>_texture names (texture layers only; empty for the others)
         int baseLayers = 0;
+        std::string lastShaderPath; // lastShader's full path, for the viewport preview (makeMultiPreview())
         std::string layersText;
         std::vector<UT_StringHolder> layerTextures;
     };
@@ -596,6 +597,7 @@ namespace HDK_Sample {
         SOP_Read3mf::ErrorCode      handleColorgroup(tinyxml2::XMLElement* element);
         SOP_Read3mf::ErrorCode      handleColor(tinyxml2::XMLElement* element, PixelColor& color);
         SOP_Read3mf::ErrorCode      handleMultiproperties(tinyxml2::XMLElement* element);
+        SOP_Read3mf::ErrorCode      makeMultiPreview(int id);
         SOP_Read3mf::ErrorCode      handleBasematerials(tinyxml2::XMLElement* element);
         SOP_Read3mf::ErrorCode      handleBase(tinyxml2::XMLElement* element, PixelColor& color);
         SOP_Read3mf::ErrorCode      handleTexture2d(tinyxml2::XMLElement* element);

@@ -493,6 +493,23 @@ srgbToLinear(float c) {
 
 
 //
+// Encode one channel from linear to sRGB (the inverse of srgbToLinear()), clamped to 0..1. Used for the viewport
+// preview images (SOP_Read3mf::makeMultiPreview()).
+//
+static inline float
+linearToSRGB(float c) {
+    if (!(c > 0.0f)) {  // Negative or NaN
+        return 0.0f;
+    }
+    if (c >= 1.0f) {
+        return 1.0f;
+    }
+    const double v = static_cast<double>(c);
+    return static_cast<float>(v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055);
+}
+
+
+//
 // Decode the RGB of a color from sRGB to linear. Alpha is not color data, so it is left alone.
 //
 static inline void
@@ -4834,6 +4851,7 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
     multiDict[id].multiPids = layersList;
     multiDict[id].multiShaders = shaderList;
     multiDict[id].baseLayers = baseLayers;
+    multiDict[id].lastShaderPath = lastShaderNode->getFullPath().toStdString();
     multiDict[id].layersText = layersText;
     multiDict[id].layerTextures = layerTextures;
     multiDict[id].lastShader = lastShaderNode->getFullPath();
@@ -4905,11 +4923,221 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
     }
 
 
+    // The viewport preview of a stack with a texture (its entries are known now)
+    if (makeMultiPreview(id) != ErrorCode::SUCCESS) {
+        return ErrorCode::OTHER;
+    }
+
     // --------
     printMap(multiDict, "multiDict", this->debug);
 
     LOG_DEBUG(this->debug, "Exiting handleMultiproperties");
 
+    return ErrorCode::SUCCESS;
+}
+
+
+//
+// The viewport preview of a multiproperties group. Without a texture layer, the top node is set to show the
+// triangles' Cd, which holds the blend. With one: Houdini's viewport can't show a layermix
+// network's blend (it shows the bottom layer), but it does show an OpenGL texture (ogl_tex#) set on the network's top
+// node. So the group's top texture layer is composited, in linear light as the 3mf blend is, over the color of the
+// layers beneath it and under the colors of any above it, into an opaque image (<stem>_preview<id>.png, next to the
+// texture), which the top node shows with that layer's uvs (layer<k>_uv). Renders use the network, not this.
+//
+// The colors beneath and above the texture are taken from the group's first entry. Where they differ between
+// entries, or a layer beneath is a texture too, the preview is only approximate, and the node says so.
+//
+SOP_Read3mf::ErrorCode
+SOP_Read3mf::makeMultiPreview(int id) {
+    auto itm = this->multiDict.find(id);
+    if (itm == this->multiDict.end()) {
+        return ErrorCode::SUCCESS;
+    }
+    const MultiData& multi = itm->second;
+    int top = -1;  // the top texture layer
+    for (size_t i = 0; i < multi.multiTypes.size(); ++i) {
+        if (multi.multiTypes[i] == MultiType::TEXTURE) {
+            top = static_cast<int>(i);
+        }
+    }
+    if (multi.multiPindices.empty() || multi.lastShaderPath.empty()) {
+        return ErrorCode::SUCCESS;  // nothing to preview
+    }
+    auto pythonText = [](const std::string& text) {
+        std::string quoted = "'";
+        for (char c : text) {
+            if (c == '\\') {
+                quoted += '/';
+            } else if (c == '\'') {
+                quoted += "\\'";
+            } else {
+                quoted += c;
+            }
+        }
+        return quoted + "'";
+    };
+    if (top < 0) {
+        // No texture: the triangles' Cd holds the blend (handleTriangle()), so the top node shows the geometry's
+        // color instead of the bottom layer's (OpenGL parameter ogl_use_geo_color, added as a spare parameter)
+        std::string script;
+        script += "import hou\n";
+        script += "n = hou.node(" + pythonText(multi.lastShaderPath) + ")\n";
+        script += "if n is not None:\n";
+        script += "    g = n.parmTemplateGroup()\n";
+        script += "    if g.find('ogl_use_geo_color') is None:\n";
+        script += "        g.append(hou.ToggleParmTemplate('ogl_use_geo_color', 'Enable Geometry Color', "
+                  "default_value=True))\n";
+        script += "        n.setParmTemplateGroup(g)\n";
+        script += "    n.parm('ogl_use_geo_color').set(1)\n";
+        {
+            PY_InterpreterAutoLock pyLock;
+            PYrunPythonStatements(script.c_str());
+        }
+        LOG_DEBUG(this->debug, "Viewport preview of group " << id << ": geometry color");
+        return ErrorCode::SUCCESS;
+    }
+
+    // An entry's colors beneath the texture, blended (the first layer opaque), and the colors above it, in order.
+    // False if a layer beneath is a texture: then the color beneath is that texture at the entry's coordinate.
+    bool approximate = false;
+    auto colorsOf = [&](const std::vector<int>& pindices, UT_Vector3& beneath, std::vector<PixelColor>& above) {
+        bool exact = true;
+        beneath = UT_Vector3(1.0f, 1.0f, 1.0f);
+        above.clear();
+        for (size_t i = 0; i < multi.multiPids.size(); ++i) {
+            if (static_cast<int>(i) == top) {
+                continue;
+            }
+            const int pid = multi.multiPids[i];
+            const int index = (i < pindices.size()) ? pindices[i] : 0;
+            PixelColor color = DEFAULT_COLOR;
+            if (multi.multiTypes[i] == MultiType::COLOR) {
+                auto itc = this->colorDict.find(pid);
+                if (itc != this->colorDict.end() && index >= 0 && index < static_cast<int>(itc->second.size())) {
+                    color = itc->second[index];
+                }
+            } else if (multi.multiTypes[i] == MultiType::BASE) {
+                auto itb = this->basematDict.find(pid);
+                if (itb != this->basematDict.end() && index >= 0 && index < static_cast<int>(itb->second.size())) {
+                    color = itb->second[index];
+                }
+            } else if (multi.multiTypes[i] == MultiType::TEXTURE) {
+                exact = false;
+                auto itt = this->texture2dgroupDict.find(pid);
+                if (itt == this->texture2dgroupDict.end()
+                    || this->colorFromTexture(itt->second, index, color) != ErrorCode::SUCCESS) {
+                    color = DEFAULT_COLOR;
+                }
+            }
+            if (static_cast<int>(i) > top) {
+                above.push_back(color);
+            } else if (i == 0) {
+                beneath = color.rgb;  // the first layer is opaque
+            } else {
+                beneath = color.rgb * color.a + beneath * (1.0f - color.a);
+            }
+        }
+        return exact;
+    };
+    UT_Vector3 beneath;
+    std::vector<PixelColor> above;
+    if (!colorsOf(multi.multiPindices[0], beneath, above)) {
+        approximate = true;
+    } else {
+        // The same for every entry? (Texture layers beneath would have been found with the first.)
+        UT_Vector3 otherBeneath;
+        std::vector<PixelColor> otherAbove;
+        for (size_t e = 1; e < multi.multiPindices.size() && !approximate; ++e) {
+            colorsOf(multi.multiPindices[e], otherBeneath, otherAbove);
+            if ((top > 0 && (otherBeneath - beneath).length() > 1e-5f)) {
+                approximate = true;
+            }
+            for (size_t a = 0; a < above.size() && !approximate; ++a) {
+                if ((otherAbove[a].rgb - above[a].rgb).length() > 1e-5f
+                    || std::fabs(otherAbove[a].a - above[a].a) > 1e-5f) {
+                    approximate = true;
+                }
+            }
+        }
+    }
+
+    // The texture as the layer has it (layer<k>_texture), composited
+    const std::string texturePath = multi.layerTextures[top].toStdString();
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    unsigned char* data = stbi_load(texturePath.c_str(), &width, &height, &channels, 4);
+    if (data == nullptr) {
+        this->addReadWarning("Couldn't load the texture " + texturePath + " of multiproperties group "
+            + std::to_string(id) + " to make its viewport preview, so the viewport shows only its bottom layer. "
+            "Renders aren't affected.");
+        return ErrorCode::SUCCESS;
+    }
+    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    for (size_t p = 0; p < pixels; ++p) {
+        unsigned char* px = data + p * 4;
+        UT_Vector3 color(px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f);
+        if (this->convertSRGB) {
+            color = UT_Vector3(srgbToLinear(color[0]), srgbToLinear(color[1]), srgbToLinear(color[2]));
+        }
+        const float alpha = (top == 0) ? 1.0f : px[3] / 255.0f;  // a first layer is opaque
+        UT_Vector3 result = color * alpha + beneath * (1.0f - alpha);
+        for (const PixelColor& over : above) {
+            result = over.rgb * over.a + result * (1.0f - over.a);
+        }
+        for (int c = 0; c < 3; ++c) {
+            float v = this->convertSRGB ? linearToSRGB(result[c]) : SYSclamp(result[c], 0.0f, 1.0f);
+            px[c] = static_cast<unsigned char>(v * 255.0f + 0.5f);
+        }
+        px[3] = 255;
+    }
+    std::string dir;
+    std::string stem;
+    std::string suffix;
+    getFileInfo(texturePath, dir, stem, suffix);
+    std::string previewPath;
+    const bool written = writeNewTexture(dir, stem, ".png", "_preview" + std::to_string(id), width, height, 4, data,
+                                         width * 4, previewPath, this->debug);
+    stbi_image_free(data);
+    if (!written) {
+        this->addReadWarning("Couldn't write the viewport preview of multiproperties group " + std::to_string(id)
+            + ", so the viewport shows only its bottom layer. Renders aren't affected.");
+        return ErrorCode::SUCCESS;
+    }
+
+    // The top node shows it, with the texture layer's uvs: OpenGL texture parameters (Houdini's ogl_ rendering
+    // properties), added as spare parameters
+    const std::string uvName = "layer" + std::to_string(top - multi.baseLayers) + "_uv";
+    std::string script;
+    script += "import hou\n";
+    script += "n = hou.node(" + pythonText(multi.lastShaderPath) + ")\n";
+    script += "if n is not None:\n";
+    script += "    g = n.parmTemplateGroup()\n";
+    script += "    if g.find('ogl_numtex') is None:\n";
+    script += "        f = hou.FolderParmTemplate('ogl_numtex', 'Diffuse Texture Layers', "
+              "folder_type=hou.folderType.MultiparmBlock)\n";
+    script += "        f.addParmTemplate(hou.ToggleParmTemplate('ogl_use_tex#', 'Use Diffuse Map #', default_value=True))\n";
+    script += "        f.addParmTemplate(hou.StringParmTemplate('ogl_tex#', 'Texture #', 1, "
+              "string_type=hou.stringParmType.FileReference))\n";
+    script += "        f.addParmTemplate(hou.StringParmTemplate('ogl_texuvset#', 'UV Set #', 1, default_value=('uv',)))\n";
+    script += "        g.append(f)\n";
+    script += "        n.setParmTemplateGroup(g)\n";
+    script += "    n.parm('ogl_numtex').set(1)\n";
+    script += "    n.parm('ogl_use_tex1').set(1)\n";
+    script += "    n.parm('ogl_tex1').set(" + pythonText(previewPath) + ")\n";
+    script += "    n.parm('ogl_texuvset1').set(" + pythonText(uvName) + ")\n";
+    {
+        PY_InterpreterAutoLock pyLock;
+        PYrunPythonStatements(script.c_str());
+    }
+    LOG_DEBUG(this->debug, "Viewport preview of group " << id << ": " << previewPath);
+
+    if (approximate) {
+        this->addReadWarning("The viewport shows multiproperties group " + std::to_string(id) + " approximately: the "
+            "colors beneath or above its texture vary across its triangles, or a layer beneath is a texture too, and the "
+            "preview uses one set. Render (the Render View, for example) for the exact look.");
+    }
     return ErrorCode::SUCCESS;
 }
 
