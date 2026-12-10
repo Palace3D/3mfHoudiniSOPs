@@ -169,7 +169,9 @@ with uvs on the geometry (for example from a UV Project SOP).
 - A triangle with `layers` takes its surface from its layers and its
   base material alone. Its `Cd` is ignored, and so is its shader's
   texture or base color, with a warning. So `Cd` can hold a preview of
-  the blend without being written.
+  the blend without being written. The shaders
+  [Node:sop/hdk_read3mf] builds only preview the layers, so they get
+  no warning.
 - A stack can have only one color layer (3mf Materials Extension), and
   any number of texture layers. Two color layers, an unknown kind of
   layer, a missing attribute, or a texture file that doesn't exist or
@@ -180,6 +182,12 @@ with uvs on the geometry (for example from a UV Project SOP).
 - In an object that has a material on any of its triangles, every
   triangle needs one, with layers or without (see Base Materials,
   above).
+
+[Node:sop/hdk_read3mf] sets these attributes when it reads a file,
+for multiproperties and for plain textures, so a file read and saved
+again keeps its stacks. To change a read model's surface, change its
+layer attributes, not its shaders: for example, point
+`layer1_texture` at a different image.
 
 The simple cases don't need layers: a color is `Cd`, a texture is a
 Principled Shader with a base color texture and `uv`, and a material
@@ -417,14 +425,6 @@ Each item below says what happens when the input is affected.
   transform that itself contains packed primitives can't be written;
   the save stops with an error. Unpack it first.
 
-- Multiproperties read with Read3mf. [Node:sop/hdk_read3mf] doesn't
-  currently set the `layers` attributes (see Layers, above), so triangles it
-  read as multiproperties with a texture layer are written with their
-  `Cd`, which Read3mf doesn't set for them, and come out white.
-  Multiproperties of colors and a base material are written back as
-  they were read. Setting the `layers` attributes yourself writes any
-  stack.
-
 - Volumes. Level sets, color, properties and material mixtures made
   of image stacks are written; implicit functions (3mf Implicit
   Extension) are not yet. Volumes inside packed primitives
@@ -438,56 +438,6 @@ Each item below says what happens when the input is affected.
   Unpack them first.
 
 @parameters
-
-Flip Normals:
-    #id: flip
-    Flip Houdini normals to match 3mf's winding order, which is
-    opposite Houdini's.
-
-Uses Shader Override:
-    #id: usedShaderOverride
-    Use a single shader across many textures. Intended for parts
-    that were imported via [Node:sop/hdk_read3mf] with its own
-    Shader Override option enabled, so the per-primitive texture
-    assignments captured on import (in the `material_override`
-    attribute) are read back out correctly on export.
-
-Convert sRGB:
-    #id: convertSRGB
-    Encode Houdini's linear `Cd` colors as sRGB when writing them,
-    since 3mf colors are sRGB by the spec. With this on, colors look
-    the same in a slicer, in other viewers, and on the printed part
-    as they did in Houdini's viewport. Applies to point, vertex,
-    primitive, and detail colors, to color layers (`layer<k>_Cd`),
-    and to the base color of plain (non-texture) shaders. Texture image files are not changed. On
-    by default. Turn it off only to reproduce files written by
-    Save3mf 3.0 or earlier, which wrote the linear values
-    unconverted.
-
-Debug:
-    #id: debug
-    Print extra diagnostic information to the console (`std::clog`)
-    while saving. Hidden by default, since this is intended for
-    development/troubleshooting rather than everyday use.
-
-    NOTE:
-        To turn this on, right-click the node and choose Parameters
-        and Channels > Edit Parameter Interface. Under Existing
-        Parameters, turn on "Show Invisible Parameters" — Debug
-        will then appear in that list. Click it, then turn off the
-        "Invisible" toggle on its Parameter Description. This makes
-        the toggle visible on this one node instance only —
-        dropping a new Save3mf node still starts with Debug hidden.
-
-Timer:
-    #id: timer
-    Report how long the save operation took.
-
-Debug Files:
-    #id: debugfiles
-    Leave the intermediate files (before they're zipped into the
-    final `.3mf`) in your temp folder for inspection, instead of
-    cleaning them up after the save.
 
 File Name:
     #id: filename
@@ -503,30 +453,13 @@ File Name:
         that were left at that default now write next to the hip file
         instead.
 
-Mesh Name (optional):
-    #id: mesh
-    Optional name for the objects inside the 3mf file. Empty by
-    default.
+Save:
+    #id: saveBtn
+    Triggers the actual write. Save3mf only writes geometry when
+    this button is pressed — simply having the node in the network
+    does not write a file.
 
-    * Empty: each object is named by the `mesh_name` primitive
-      attribute, which [Node:sop/hdk_read3mf] writes (see the tip
-      above). An object without one is written with no name: the
-      file leaves out its `name` attribute rather than writing an
-      empty one, since the 3mf Core Specification makes object names
-      optional.
-    * Set: every object gets this name, and any `mesh_name` attribute
-      is ignored, with a warning. This is handy for a model written as
-      a single object.
-
-    With __Split into Objects__ off, all the primitives become one
-    object, which can have only one name: if they carry several
-    different `mesh_name` values, the first is used, with a warning.
-
-    NOTE:
-        In earlier versions Mesh Name defaulted to `my-mesh`, so every
-        object was named that unless the field was cleared. Nodes that
-        were left at that default now use `mesh_name` instead. A node
-        where `my-mesh` was typed in by hand keeps it.
+== Objects ==
 
 Split into Objects:
     #id: splitObjects
@@ -588,65 +521,30 @@ Object Attribute:
     automatically. Without the attribute, objects are also numbered
     automatically.
 
-Material Attribute:
-    #id: materialAttrib
-    The string primitive attribute naming each triangle's base
-    material, e.g. `PA12`. The default, `base_material`, is the
-    attribute [Node:sop/hdk_read3mf] adds. Display colors come from the
-    `base_displaycolor` primitive attribute, or else mid-gray. Without
-    the attribute (or with this empty), no materials are written, as
-    in earlier versions. See Base Materials, above.
+Mesh Name (optional):
+    #id: mesh
+    Optional name for the objects inside the 3mf file. Empty by
+    default.
 
-Title (optional):
-    #id: title
-    Optional title written into the 3mf file's metadata header.
-    Overridden by the `out_title` detail attribute if this is left
-    blank — see the tip above.
+    * Empty: each object is named by the `mesh_name` primitive
+      attribute, which [Node:sop/hdk_read3mf] writes (see the tip
+      above). An object without one is written with no name: the
+      file leaves out its `name` attribute rather than writing an
+      empty one, since the 3mf Core Specification makes object names
+      optional.
+    * Set: every object gets this name, and any `mesh_name` attribute
+      is ignored, with a warning. This is handy for a model written as
+      a single object.
 
-Description (optional):
-    #id: description
-    Optional description written into the 3mf file's metadata
-    header. Overridden by the `out_description` detail attribute if
-    this is left blank — see the tip above.
+    With __Split into Objects__ off, all the primitives become one
+    object, which can have only one name: if they carry several
+    different `mesh_name` values, the first is used, with a warning.
 
-Designer (optional):
-    #id: designer
-    Optional designer name written into the 3mf file's metadata
-    header. Overridden by the `out_designer` detail attribute if
-    this is left blank — see the tip above.
-
-Copyright (optional):
-    #id: copyright
-    Optional copyright notice written into the 3mf file's metadata
-    header, for example `(c) 2026 Palace3D`. Overridden by the
-    `out_copyright` detail attribute if this is left blank — see the
-    tip above.
-
-License Terms (optional):
-    #id: licenseterms
-    Optional license terms written into the 3mf file's metadata
-    header: a license name such as `CC BY-NC 4.0`, or the terms under
-    which the model may be printed or shared. Overridden by the
-    `out_licenseterms` detail attribute if this is left blank — see
-    the tip above.
-
-Rating (optional):
-    #id: rating
-    Optional rating written into the 3mf file's metadata header. The
-    3mf Core Specification doesn't say what form a rating takes, so
-    any text can go here. Overridden by the `out_rating` detail
-    attribute if this is left blank — see the tip above.
-
-Creation Date (optional):
-    #id: creationdate
-    Optional date the model was first created, written into the 3mf
-    file's metadata header, for example `2026-11-29`. Any text can go
-    here. Overridden by the `out_creationdate` detail attribute if
-    this is left blank — see the tip above. The file's modification
-    date is always written, as the local time of the save in the ISO
-    8601 form `2026-11-29T17:14:05-08:00`, so it needs no parameter.
-    To carry a file's original creation date through a read and save,
-    use `s@out_creationdate = s@in_creationdate;`.
+    NOTE:
+        In earlier versions Mesh Name defaulted to `my-mesh`, so every
+        object was named that unless the field was cleared. Nodes that
+        were left at that default now use `mesh_name` instead. A node
+        where `my-mesh` was typed in by hand keeps it.
 
 Write Packed Primitives as Instances:
     #id: allowPacked
@@ -693,6 +591,44 @@ Write Packed Primitives as Instances:
     Packed Disk files) can be written. Others, such as packed
     fragments or Alembic, stop the save with an error; unpack them
     first.
+
+Flip Normals:
+    #id: flip
+    Flip Houdini normals to match 3mf's winding order, which is
+    opposite Houdini's.
+
+== Color & Materials ==
+
+Convert sRGB:
+    #id: convertSRGB
+    Encode Houdini's linear `Cd` colors as sRGB when writing them,
+    since 3mf colors are sRGB by the spec. With this on, colors look
+    the same in a slicer, in other viewers, and on the printed part
+    as they did in Houdini's viewport. Applies to point, vertex,
+    primitive, and detail colors, to color layers (`layer<k>_Cd`),
+    and to the base color of plain (non-texture) shaders. Texture image files are not changed. On
+    by default. Turn it off only to reproduce files written by
+    Save3mf 3.0 or earlier, which wrote the linear values
+    unconverted.
+
+Material Attribute:
+    #id: materialAttrib
+    The string primitive attribute naming each triangle's base
+    material, e.g. `PA12`. The default, `base_material`, is the
+    attribute [Node:sop/hdk_read3mf] adds. Display colors come from the
+    `base_displaycolor` primitive attribute, or else mid-gray. Without
+    the attribute (or with this empty), no materials are written, as
+    in earlier versions. See Base Materials, above.
+
+Uses Shader Override:
+    #id: usedShaderOverride
+    Use a single shader across many textures. Intended for parts
+    that were imported via [Node:sop/hdk_read3mf] with its own
+    Shader Override option enabled, so the per-primitive texture
+    assignments captured on import (in the `material_override`
+    attribute) are read back out correctly on export.
+
+== Volumes ==
 
 Volumes:
     #id: volumes
@@ -847,11 +783,85 @@ Distance Range:
       plenty. Below 2 voxel sizes the surface can come out lumpy, and
       the node warns. Mostly useful with 8-bit.
 
-Save:
-    #id: saveBtn
-    Triggers the actual write. Save3mf only writes geometry when
-    this button is pressed — simply having the node in the network
-    does not write a file.
+== Metadata ==
+
+Title (optional):
+    #id: title
+    Optional title written into the 3mf file's metadata header.
+    Overridden by the `out_title` detail attribute if this is left
+    blank — see the tip above.
+
+Description (optional):
+    #id: description
+    Optional description written into the 3mf file's metadata
+    header. Overridden by the `out_description` detail attribute if
+    this is left blank — see the tip above.
+
+Designer (optional):
+    #id: designer
+    Optional designer name written into the 3mf file's metadata
+    header. Overridden by the `out_designer` detail attribute if
+    this is left blank — see the tip above.
+
+Copyright (optional):
+    #id: copyright
+    Optional copyright notice written into the 3mf file's metadata
+    header, for example `(c) 2026 Palace3D`. Overridden by the
+    `out_copyright` detail attribute if this is left blank — see the
+    tip above.
+
+License Terms (optional):
+    #id: licenseterms
+    Optional license terms written into the 3mf file's metadata
+    header: a license name such as `CC BY-NC 4.0`, or the terms under
+    which the model may be printed or shared. Overridden by the
+    `out_licenseterms` detail attribute if this is left blank — see
+    the tip above.
+
+Rating (optional):
+    #id: rating
+    Optional rating written into the 3mf file's metadata header. The
+    3mf Core Specification doesn't say what form a rating takes, so
+    any text can go here. Overridden by the `out_rating` detail
+    attribute if this is left blank — see the tip above.
+
+Creation Date (optional):
+    #id: creationdate
+    Optional date the model was first created, written into the 3mf
+    file's metadata header, for example `2026-11-29`. Any text can go
+    here. Overridden by the `out_creationdate` detail attribute if
+    this is left blank — see the tip above. The file's modification
+    date is always written, as the local time of the save in the ISO
+    8601 form `2026-11-29T17:14:05-08:00`, so it needs no parameter.
+    To carry a file's original creation date through a read and save,
+    use `s@out_creationdate = s@in_creationdate;`.
+
+== Debug and Timing ==
+
+Timer:
+    #id: timer
+    Report how long the save operation took.
+
+Debug Files:
+    #id: debugfiles
+    Leave the intermediate files (before they're zipped into the
+    final `.3mf`) in your temp folder for inspection, instead of
+    cleaning them up after the save.
+
+Debug:
+    #id: debug
+    Print extra diagnostic information to the console (`std::clog`)
+    while saving. Hidden by default, since this is intended for
+    development/troubleshooting rather than everyday use.
+
+    NOTE:
+        To turn this on, right-click the node and choose Parameters
+        and Channels > Edit Parameter Interface. Under Existing
+        Parameters, turn on "Show Invisible Parameters" — Debug
+        will then appear in that list. Click it, then turn off the
+        "Invisible" toggle on its Parameter Description. This makes
+        the toggle visible on this one node instance only —
+        dropping a new Save3mf node still starts with Debug hidden.
 
 @related
 

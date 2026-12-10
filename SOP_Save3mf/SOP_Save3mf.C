@@ -226,27 +226,41 @@ static PRM_Default  distancerangen(0.0); // The volume's own range of values
 static PRM_Range    distanceRangeRange(PRM_RANGE_RESTRICTED, 0.0, PRM_RANGE_UI, 5.0);
 static PRM_Default  materialattribn(0, "base_material"); // The attribute Read3mf writes
 
+// The folders the parameters are in, and how many parameters each holds (myTemplateList; the Volumes list counts
+// as one)
+static PRM_Name     foldersName("folders", "Folders");
+static PRM_Default  folders[] = {
+    PRM_Default(5, "Objects"),
+    PRM_Default(3, "Color & Materials"),
+    PRM_Default(4, "Volumes"),
+    PRM_Default(7, "Metadata"),
+    PRM_Default(3, "Debug and Timing"),
+};
+
 // SOP parameter template
 // type, vector size, nameptr, defaultsptr, choiceptr, rangeptr, callbackfunc, ...
 // To set help text, though, you need the spareptr to be set to 0 and the the paramgroup set to 1.
 PRM_Template
 SOP_Save3mf::myTemplateList[] = {
-    PRM_Template(PRM_TOGGLE,	1, &names[0], &flipit, 0, 0, 0, 0, 1, "Flip Houdini normals to match 3mf normals."),
-    PRM_Template(PRM_TOGGLE,    1, &names[1], &usedOverride, 0, 0, 0, 0, 1, "Uses a single shader for many textures."),
-    PRM_Template(PRM_TOGGLE,    1, &names[11], &convertit, 0, 0, 0, 0, 1, "Encode Houdini's linear Cd colors as sRGB in the 3mf file. 3mf uses sRGB colors, but this toggle exists to accommodate previous versions of the exporter - v3.0 and before - that used linear colors instead."),
-    PRM_Template(PRM_Type(PRM_TOGGLE) | PRM_TYPE_INVISIBLE,    1, &names[2], &debugit, 0, 0, 0, 0, 1, "Print debug information."),
-    PRM_Template(PRM_TOGGLE,    1, &names[3], &timeit, 0, 0, 0, 0, 1, "Report the time it took to save the model."),
-    PRM_Template(PRM_TOGGLE,    1, &names[4], &debugfilesn, 0, 0, 0, 0, 1, "Preserve intermediate model files in your temp folder for inspection."),
+    PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf output file. The default, $HIP/my-model.3mf, writes it next to the hip file. If this parameter is empty and a detail string attribute out_filename is set, then that attribute value will be used."),
+    PRM_Template(PRM_CALLBACK,  1, &names[10], 0, 0, 0, &SOP_Save3mf::save, 0, 1, "Save the 3mf model."),
+    PRM_Template(PRM_SWITCHER,  sizeof(folders) / sizeof(PRM_Default), &foldersName, folders),
+    // Objects
     PRM_Template(PRM_TOGGLE,    1, &names[12], &splitn, 0, 0, 0, 0, 1, "Write one 3mf object per distinct value of the Object Attribute, instead of a single object for the whole input."),
     PRM_Template(PRM_STRING,    1, &names[13], &objectattribn, 0, 0, 0, 0, 1, "Primitive attribute holding each primitive's object id. With an integer attribute, the values (1 or greater) become the objects' ids in the file: with Split into Objects on, one object per value; with it off, the single object takes the first primitive's value. A string attribute can be used for splitting, with the objects numbered automatically. The default, object_id, is the attribute Read3mf adds."),
-    PRM_Template(PRM_STRING,    1, &names[23], &materialattribn, 0, 0, 0, 0, 1, "String primitive attribute naming each triangle's base material (3mf Core Specification), e.g. PA12, as the printer or print-prep software should know it. Triangles with the same name share one material. Display colors come from the base_displaycolor primitive attribute (linear, encoded with Convert sRGB), or else mid-gray. If an object has a material on any triangle, every triangle of that object needs one. The default, base_material, is the attribute Read3mf adds. Without the attribute, no materials are written."),
+    PRM_Template(PRM_STRING,	1, &names[5], &meshn, 0, 0, 0, 0, 1, "Optional name for the objects in the 3mf file. Empty (the default): each object is named by its mesh_name primitive attribute, which Read3mf writes. Set: this name is given to every object, and any mesh_name attribute is ignored, with a warning. Handy for a model with a single object."),
     PRM_Template(PRM_TOGGLE,    1, &names[14], &allowpackedn, 0, 0, 0, 0, 1, "Write packed primitives as 3mf instances: each distinct packed geometry is written once, as an object, and each packed primitive becomes a build item placing it with its transform. Packs inside packs become 3mf components. Off: packed primitives are an error; unpack them first."),
+    PRM_Template(PRM_TOGGLE,	1, &names[0], &flipit, 0, 0, 0, 0, 1, "Flip Houdini normals to match 3mf normals."),
+    // Color & Materials
+    PRM_Template(PRM_TOGGLE,    1, &names[11], &convertit, 0, 0, 0, 0, 1, "Encode Houdini's linear Cd colors as sRGB in the 3mf file. 3mf uses sRGB colors, but this toggle exists to accommodate previous versions of the exporter - v3.0 and before - that used linear colors instead."),
+    PRM_Template(PRM_STRING,    1, &names[23], &materialattribn, 0, 0, 0, 0, 1, "String primitive attribute naming each triangle's base material (3mf Core Specification), e.g. PA12, as the printer or print-prep software should know it. Triangles with the same name share one material. Display colors come from the base_displaycolor primitive attribute (linear, encoded with Convert sRGB), or else mid-gray. If an object has a material on any triangle, every triangle of that object needs one. The default, base_material, is the attribute Read3mf adds. Without the attribute, no materials are written."),
+    PRM_Template(PRM_TOGGLE,    1, &names[1], &usedOverride, 0, 0, 0, 0, 1, "Uses a single shader for many textures."),
+    // Volumes
     PRM_Template(PRM_MULTITYPE_LIST, volumeEntryTemplates, 1, &names[19], &volumesCountDefault, 0, 0, "Volumes to write with the 3mf Volumetric Extension, one entry per name: signed distance volumes as level set objects; color, property and material volumes as what fills the objects with the same object id. Volumes not named here are left out, with a warning."),
     PRM_Template(PRM_TOGGLE,    1, &names[22], PRMzeroDefaults, 0, 0, 0, 0, 1, "Mark the 3mf Volumetric Extension as required whenever the file has volume data (color, materials or properties), so a program that doesn't understand the extension refuses the file instead of printing the meshes without it. Turn it on when the part doesn't work or look right without its volume data, e.g. a conductive trace. Off (the default): only level sets and required properties mark it required, and other volume data is optional."),
     PRM_Template(PRM_ORD,       1, &names[20], &bitdepthn, &bitDepthMenu, 0, 0, 0, 1, "Bits per voxel in the PNG images that hold the volumes. 16-bit (the default, and what the 3mf Volumetric Extension recommends) keeps values to 1/65535 of the stored range; 8-bit to 1/255 of it, which is only enough for level sets with a small Distance Range, and makes dark linear colors coarse."),
     PRM_Template(PRM_FLT,       1, &names[21], &distancerangen, 0, &distanceRangeRange, 0, 0, 1, "0 (the default): store the volume's whole range of values. Otherwise distances are clamped to plus or minus this (in model units, millimeters), so the stored steps are finer. Only the values near the surface shape it, so 3 to 5 voxel sizes is plenty; less than 2 voxel sizes can make the surface lumpy. Mostly useful with 8-bit."),
-    PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf output file. The default, $HIP/my-model.3mf, writes it next to the hip file. If this parameter is empty and a detail string attribute out_filename is set, then that attribute value will be used."),
-    PRM_Template(PRM_STRING,	1, &names[5], &meshn, 0, 0, 0, 0, 1, "Optional name for the objects in the 3mf file. Empty (the default): each object is named by its mesh_name primitive attribute, which Read3mf writes. Set: this name is given to every object, and any mesh_name attribute is ignored, with a warning. Handy for a model with a single object."),
+    // Metadata
     PRM_Template(PRM_STRING,    1, &names[7], &titlen, 0, 0, 0, 0, 1, "Optional title to include in the 3mf header. If this parameter is empty and a detail string attribute out_title is set, that attribute value will be used."),
     PRM_Template(PRM_STRING,    1, &names[8], &descriptionn, 0, 0, 0, 0, 1, "Optional description to include in the 3mf header. If this parameter is empty and a detail string attribute out_description is set, that attribute value will be used."),
     PRM_Template(PRM_STRING,    1, &names[9], &designern, 0, 0, 0, 0, 1, "Optional designer's name to include in the 3mf header. If this parameter is empty and a detail string attribute out_designer is set, that attribute value will be used."),
@@ -254,7 +268,10 @@ SOP_Save3mf::myTemplateList[] = {
     PRM_Template(PRM_STRING,    1, &names[16], &licensetermsn, 0, 0, 0, 0, 1, "Optional license terms to include in the 3mf header, e.g. CC BY-NC 4.0, or the terms under which the model may be printed. If this parameter is empty and a detail string attribute out_licenseterms is set, that attribute value will be used."),
     PRM_Template(PRM_STRING,    1, &names[17], &ratingn, 0, 0, 0, 0, 1, "Optional rating to include in the 3mf header. The 3mf specification doesn't define its form, so any text will do. If this parameter is empty and a detail string attribute out_rating is set, that attribute value will be used."),
     PRM_Template(PRM_STRING,    1, &names[18], &creationdaten, 0, 0, 0, 0, 1, "Optional date the model was first created, to include in the 3mf header, e.g. 2026-11-29. Any text will do. If this parameter is empty and a detail string attribute out_creationdate is set, that attribute value will be used. The modification date is always written, as the time of the save."),
-    PRM_Template(PRM_CALLBACK,  1, &names[10], 0, 0, 0, &SOP_Save3mf::save, 0, 1, "Save the 3mf model."),
+    // Debug and Timing
+    PRM_Template(PRM_TOGGLE,    1, &names[3], &timeit, 0, 0, 0, 0, 1, "Report the time it took to save the model."),
+    PRM_Template(PRM_TOGGLE,    1, &names[4], &debugfilesn, 0, 0, 0, 0, 1, "Preserve intermediate model files in your temp folder for inspection."),
+    PRM_Template(PRM_Type(PRM_TOGGLE) | PRM_TYPE_INVISIBLE,    1, &names[2], &debugit, 0, 0, 0, 0, 1, "Print debug information."),
     PRM_Template(),
 };
 

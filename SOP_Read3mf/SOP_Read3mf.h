@@ -112,6 +112,13 @@ namespace HDK_Sample {
         // layer<k>_texture names (texture layers only; empty for the others)
         int baseLayers = 0;
         std::string lastShaderPath; // lastShader's full path, for the viewport preview (makeMultiPreview())
+        // The viewport preview (makeMultiPreview()): whether its image covers more than one tile of the top texture
+        // layer's coordinates, so its triangles need preview_uv; that layer's k; and the area of its coordinates the
+        // image covers (corner and size)
+        bool previewUV = false;
+        int previewLayer = -1;
+        UT_Vector2 previewMin = UT_Vector2(0.0f, 0.0f);
+        UT_Vector2 previewExtent = UT_Vector2(1.0f, 1.0f);
         std::string layersText;
         std::vector<UT_StringHolder> layerTextures;
     };
@@ -282,6 +289,8 @@ namespace HDK_Sample {
         static constexpr PixelColor             WHITE = { UT_Vector3(1.0, 1.0, 1.0), 1.0f };
         static constexpr PixelColor             DEFAULT_COLOR = WHITE;
         static constexpr int                DEFAULT_GROUP = -1;
+        // The most pixels on a side of a multiproperties group's viewport preview image (makeMultiPreview())
+        static constexpr int                PREVIEW_MAX = 4096;
         // Default Asset Folder: next to the .hip file. ($HIP is expanded when the parameter is evaluated.)
         static constexpr std::string_view   EXTRACTFOLDER_DEFAULT = "$HIP/read3mf_Assets";
 
@@ -351,6 +360,7 @@ namespace HDK_Sample {
         bool                GEO(fpreal t) { return evalInt("geo", 0, t); }
         bool                OVERRIDE(fpreal t) { return evalInt("overrideShader", 0, t); }
         bool                CONVERTSRGB(fpreal t) { return evalInt("convertSRGB", 0, t); }
+        bool                VIEWPORTPREVIEW(fpreal t) { return evalInt("viewportPreview", 0, t); }
         bool                TIMER(fpreal t) { return evalInt("timer", 0, t); }
         void                FILENAME(std::string& my_file, fpreal t)    { UT_StringHolder result; evalString(result, "filename", 0, t); my_file = result.toStdString(); return;}
         void                ASSETS(std::string& my_assets, fpreal t)   { UT_StringHolder result; evalString(result, "assets", 0, t); my_assets = result.toStdString(); return;}
@@ -361,6 +371,7 @@ namespace HDK_Sample {
         bool                flip = true;
         bool                overrideShader = false;
         bool                convertSRGB = true;
+        bool                viewportPreview = true; // Make the viewport show multiproperties as they render
         bool                timer = false;
         bool                build = true;
         bool                geoOnly = false;
@@ -482,6 +493,7 @@ namespace HDK_Sample {
         GU_Detail*              layerAttrGdp = nullptr;
         GA_RWHandleS            layers_h;
         std::vector<LayerAttrs> layerAttrs;
+        GA_RWHandleV2           previewUV_h;  // preview_uv (vertex), on the detail bindLayerAttrs() bound
         void                bindLayerAttrs(GU_Detail* objGdp);
         LayerAttrs*         layerAttrsFor(int k, MultiType kind);
 

@@ -9,7 +9,9 @@
 == Overview ==
 
 Read3mf unpacks a 3mf archive and imports its geometry, along with
-its colors, textures and base materials where present.
+its colors, textures and base materials where present. Stacks of
+them (multiproperties) come in as layer attributes, which
+[Node:sop/hdk_save3mf] writes back; see Layers, below.
 
 WARNING:
     Files written by Save3mf 3.0 or earlier hold Houdini's linear
@@ -96,6 +98,8 @@ Primitive attributes, tagging every primitive with which 3mf
   (or its own color, over the material). [Node:sop/hdk_save3mf] writes
   base materials from these attributes. With Only Geometry on, they
   aren't read.
+- `layers` (string) and the `layer<k>_*` attributes: the triangle's
+  stack of colors and textures, if it has one. See Layers, below.
 
 NOTE:
     These survive merging multiple objects into one piece of
@@ -113,6 +117,47 @@ The triangles inside keep `object_id`, `mesh_name`, `model_file` and
 `file_object_id`. The packed primitives' own attributes have
 different names so that an Unpack SOP copying attributes down onto
 the triangles doesn't overwrite them.
+
+== Layers ==
+
+A 3mf triangle can have a stack of surface properties
+(multiproperties, 3mf Materials Extension): a base material at the
+bottom, if it has one, then colors and textures, each covering the
+ones beneath it by its own alpha. A bar code printed over a colored
+part made of PA12, for example, is a texture over a color over the
+material.
+
+Read3mf puts each triangle's stack in attributes: the same ones
+[Node:sop/hdk_save3mf] writes stacks from, so a file read and saved
+again keeps its stacks. The attributes hold what's in the file; the
+shaders Read3mf builds only show it.
+
+- `base_material` and `base_displaycolor`: the material at the
+  bottom, if there is one (see Imported Attributes, above).
+- `layers` (string primitive attribute): the kinds of layer above the
+  material, bottom to top, separated by spaces: `color` or `texture`.
+  For example, `color texture` is a color with a texture over it.
+- `layer<k>_Cd` (vertex vector) and `layer<k>_alpha` (vertex float):
+  color layer k's color, decoded with __Convert sRGB__, and its alpha
+  as the file has it. k counts the entries of `layers` from 0, so in
+  `color texture` the color is layer 0 and the texture layer 1.
+- `layer<k>_texture` (string primitive attribute): texture layer k's
+  image, in the __Asset Folder__. For a texture whose tile style is
+  mirror, clamp or none, it's a copy Read3mf has adjusted so that it
+  simply repeats, with `layer<k>_uv` to match, so it looks and saves
+  the same.
+- `layer<k>_uv` (vertex attribute): texture layer k's uvs.
+
+A triangle with a plain texture, outside any stack, gets `layers` set
+to `texture`, with `layer0_texture` and `layer0_uv` (and `uv`, as
+before). Triangles with a plain color or material don't get `layers`.
+
+Where `layers` is set, [Node:sop/hdk_save3mf] writes the stack from
+these attributes and ignores the triangle's `Cd` and shaders. So to
+change a read model's surface, change its layer attributes: for
+example, point `layer1_texture` at a different image. `Cd` holds a
+preview of a stack of colors and materials: their blend at each
+corner.
 
 == Level Sets ==
 
@@ -132,10 +177,12 @@ outside, as VDB from Polygons and IsoOffset make it. The volume:
   level sets.
 - Displays as its surface in the viewport. Convert VDB turns it into
   a VDB; Convert Volume or VDB Convert turns it into polygons.
-- Covers the object's bounding box plus one voxel all round, with
-  voxels as small as the smallest voxel of the file's images. For a
-  file from [Node:sop/hdk_save3mf] they fall exactly on the original
-  voxels, so the values come back unchanged.
+- Covers the object's bounding box plus one voxel all round, on the
+  file's own voxels where its images aren't rotated relative to the
+  object (so the voxels can be longer along one axis than another,
+  as the file's are), and otherwise with voxels as small as the
+  images' smallest. A file from [Node:sop/hdk_save3mf] comes back on
+  its original voxels, with its values unchanged.
 - Is cut off at the bounding box, as the extension requires: each
   voxel holds the larger of the file's value and the distance to the
   box, so the shape is closed where the box cuts it.
@@ -213,7 +260,7 @@ Visualization or Volume Slice SOP to see them.
 
 == Materials and Shaders ==
 
-If the 3mf file has texture or multi-property data (and Only
+If the 3mf file has texture or multiproperties data (and Only
 Geometry is off), Read3mf creates a subnet alongside itself to hold
 the materials it builds, named after the node with `_subnet`
 appended (e.g. a node named `read3mf1` gets a sibling subnet named
@@ -235,6 +282,36 @@ NOTE:
     out darker, and a dark layer that is only partly opaque over a
     bright one shows up more strongly in them, so expect blended areas
     to look lighter and smoother in Houdini than in those images.
+
+=== Viewport preview ===
+
+Houdini's viewport shows only the bottom layer of a multiproperties
+shader network, though renders (the Render View, for example) show
+the whole stack. So with __Viewport Preview__ on (the default),
+Read3mf sets each multiproperties group's top shader node to show the
+whole stack in the viewport, through OpenGL spare parameters:
+
+- A stack of colors and materials: Enable Geometry Color
+  (`ogl_use_geo_color`), so the viewport shows `Cd`, which holds the
+  blend.
+- A stack with a texture: an image of the whole stack, blended as it
+  renders, baked into the Asset Folder next to the top texture as
+  `<image>_preview<id>.png` (id being the multiproperties group's id
+  in the file), and shown as the node's diffuse texture (`ogl_tex1`).
+  Where the top texture's uvs stay within one repeat of its image, the
+  viewport uses its `layer<k>_uv`. Otherwise the image covers their
+  whole range, and the triangles get a `preview_uv` vertex attribute
+  to show it with. Like `Cd`, `preview_uv` is only for the preview:
+  [Node:sop/hdk_save3mf] ignores it.
+
+The preview is exact when the stack's color layers are the same
+across the group, and its textures' uvs line up with one another
+(one texture stretched, moved or turned relative to another, as is
+usual). Otherwise, or when the image would need more than 4096 pixels
+on a side, the preview is approximate, and Read3mf puts a warning on
+the node naming the group; render for the exact look. Baking takes
+time and space for very large textures. Turn __Viewport Preview__ off
+to skip it: the viewport then shows each stack's bottom layer.
 
 NOTE:
     The subnet is destroyed and rebuilt fresh every time Read is
@@ -319,10 +396,29 @@ is affected.
 
 @parameters
 
-Flip Normals:
-    #id: flip
-    Flip 3mf normals to match Houdini's winding order, which is
-    opposite 3mf's.
+File Name:
+    #id: filename
+    Path to the 3mf file to read.
+
+Asset Folder:
+    #id: assets
+    Folder into which the 3mf archive is unpacked (textures and
+    other referenced files land here during the read). The default,
+    `$HIP/read3mf_Assets`, is a folder next to your .hip file. A
+    relative path is taken from Houdini's current folder. Each Read
+    unpacks into a new subfolder, `<node name>/read-<number>`, so it
+    never overwrites files from an earlier read that a render view
+    may still have open. Older read folders for the node are deleted
+    on the next Read; any a renderer still has open are left until a
+    later one. It must be a folder: if it names a file, Read3mf stops
+    with an error saying so.
+
+Read:
+    #id: readBtn
+    Triggers the actual read. Read3mf only (re-)imports geometry
+    when this button is pressed.
+
+== Objects ==
 
 Apply Build Instructions:
     #id: build
@@ -375,18 +471,16 @@ Read Instances as Packed Primitives:
         Materials on the Rendering tab to save all materials and
         re-render.
 
+Flip Normals:
+    #id: flip
+    Flip 3mf normals to match Houdini's winding order, which is
+    opposite 3mf's.
+
+== Color & Materials ==
+
 Only Geometry:
     #id: geo
     Import geometry only — skip color and texture information.
-
-Shader Override:
-    #id: overrideShader
-    Use a single shader for multiple textures on import, recording
-    the per-primitive texture assignment in a `material_override`
-    attribute rather than assigning a distinct shader per texture.
-    Intended to pair with [Node:sop/hdk_save3mf]'s own Uses Shader
-    Override option, so a round-tripped part re-exports its texture
-    assignments correctly.
 
 Convert sRGB:
     #id: convertSRGB
@@ -401,6 +495,26 @@ Convert sRGB:
     on for files from other applications. Turn it off for files
     written by Save3mf 3.0 or earlier, which stored linear values
     unconverted (see the warning at the top of this page).
+
+Shader Override:
+    #id: overrideShader
+    Use a single shader for multiple textures on import, recording
+    the per-primitive texture assignment in a `material_override`
+    attribute rather than assigning a distinct shader per texture.
+    Intended to pair with [Node:sop/hdk_save3mf]'s own Uses Shader
+    Override option, so a round-tripped part re-exports its texture
+    assignments correctly.
+
+Viewport Preview:
+    #id: viewportPreview
+    Make the viewport show multiproperties (stacks of a base material,
+    colors and textures) as they render: see Viewport preview, under
+    Materials and Shaders, above. On by default. Off: no preview
+    images are baked, and the viewport shows each stack's bottom layer.
+    Renders and [Node:sop/hdk_save3mf] aren't affected either way.
+    Takes effect the next time Read is pressed.
+
+== Volumes ==
 
 Maximum Voxels (Millions):
     #id: maxVoxels
@@ -421,6 +535,12 @@ Maximum Voxels (Millions):
       voxels just large enough to fit, with a warning giving the voxel
       size used. These usually change slowly, so they lose little.
 
+== Debug and Timing ==
+
+Timer:
+    #id: timer
+    Report how long the read operation took.
+
 Debug:
     #id: debug
     Print extra diagnostic information to the console (`std::clog`)
@@ -435,31 +555,6 @@ Debug:
         "Invisible" toggle on its Parameter Description. This makes
         the toggle visible on this one node instance only —
         dropping a new Read3mf node still starts with Debug hidden.
-
-Timer:
-    #id: timer
-    Report how long the read operation took.
-
-File Name:
-    #id: filename
-    Path to the 3mf file to read.
-
-Asset Folder:
-    #id: assets
-    Folder into which the 3mf archive is unpacked (textures and
-    other referenced files land here during the read). The default,
-    `$HIP/read3mf_Assets`, is a folder next to your .hip file. A
-    relative path is taken from Houdini's current folder. Each Read
-    unpacks into a new subfolder, `<node name>/read-<number>`, so it
-    never overwrites files from an earlier read that a render view
-    may still have open. Older read folders for the node are deleted
-    on the next Read; any a renderer still has open are left until a
-    later one.
-
-Read:
-    #id: readBtn
-    Triggers the actual read. Read3mf only (re-)imports geometry
-    when this button is pressed.
 
 @related
 

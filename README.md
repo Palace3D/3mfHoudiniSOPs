@@ -326,6 +326,17 @@ layer show more strongly over a bright one. So blended areas can look
 lighter and smoother in Houdini than in those thumbnails; that
 difference is expected.
 
+**Multiproperties in the viewport.** Houdini's viewport shows only the
+bottom layer of a stack's shader network; renders show the whole
+stack. So `Read3mf` sets each stack's top shader node to show the
+blend in the viewport too: `Cd` for a stack of colors and materials,
+and for a stack with a texture an image of the whole stack, baked
+into the Asset Folder (`<image>_preview<id>.png`). Where the textures'
+uvs don't line up with one another, or the colors vary across the
+stack, the preview is approximate, with a warning on the node; render
+for the exact look. **Viewport Preview**, on by default, turns this
+off.
+
 ## Debug Logging
 
 Both SOPs have a `Debug` toggle that prints extra diagnostic
@@ -413,9 +424,12 @@ attributes: `layers` lists the kinds of layer bottom to top (`color`
 or `texture`, e.g. `color texture`), and `layer<k>_Cd`,
 `layer<k>_alpha`, `layer<k>_texture` and `layer<k>_uv` give each
 one's color, alpha, image file and uvs. `Save3mf` writes the stack as
-3mf multiproperties. The simple cases don't need layers: a color is
-`Cd`, and a texture is a Principled Shader's base color texture with
-`uv`. The `Save3mf` help has the details.
+3mf multiproperties. `Read3mf` reads stacks (and plain textures) into
+the same attributes, so a file read and saved again keeps them; to
+change a read model's surface, change its layer attributes rather than
+its shaders. The simple cases don't need layers: a color is `Cd`, and a
+texture is a Principled Shader's base color texture with `uv`. The
+`Save3mf` help has the details.
 
 With **Write Packed Primitives as Instances** on, `Save3mf` writes each distinct
 packed geometry once and places it with each packed primitive's
@@ -471,6 +485,22 @@ that let `Save3mf` write them back the same.
 The 3mf Consortium's viewer Gladius currently shows level sets turned
 180 degrees about Z compared with the extension's definition (its
 Figure 3-1), which both SOPs follow.
+
+## Upgrading to 2.1.0
+
+- **Multiproperties attributes.** `Read3mf` used to give each layer of
+  a multiproperties group attributes named after the group and layer:
+  `Cd_<group>_<layer>`, `alpha_<group>_<layer>`, `uv_<group>_<layer>`
+  and `basecolor_texture_<group>_<layer>`. It now describes every
+  stack with `layers` and `layer<k>_Cd`, `layer<k>_alpha`,
+  `layer<k>_uv` and `layer<k>_texture`, the attributes `Save3mf`
+  writes stacks from, where k counts the layers above any base
+  material from 0. Scenes that use the old names need updating; read
+  the file again to get the new ones.
+- **Plain textures** now also get `layers` (`texture`),
+  `layer0_texture` and `layer0_uv`, alongside `uv`.
+- **Parameters** of both nodes are now grouped in folders. Their names
+  haven't changed, so saved scenes keep their values.
 
 ## Limitations
 
@@ -533,9 +563,3 @@ Figure 3-1), which both SOPs follow.
   volumes whose voxels aren't evenly spaced (such as frustum-shaped
   ones), stop the save with an error. Color, properties and materials
   aren't written for instanced (packed) objects, with a warning.
-- `Read3mf` doesn't currently set the `layers` attributes, so
-  multiproperties with a texture layer, as it brings them in, are
-  saved with their `Cd`, which `Read3mf` doesn't set for them, and
-  come out white. Multiproperties of colors and a base material are
-  saved back as they were read, and setting the `layers` attributes
-  yourself writes any stack.

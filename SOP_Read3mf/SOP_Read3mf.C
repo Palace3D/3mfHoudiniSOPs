@@ -195,6 +195,16 @@ static PRM_Name names[] = {
     PRM_Name("convertSRGB", "Convert sRGB"), // 3mf colors are sRGB, Houdini's Cd is linear
     PRM_Name("packInstances", "Read Instances as Packed Primitives"), // Build items and components as packed primitives
     PRM_Name("maxVoxels", "Maximum Voxels (Millions)"), // Largest volume (level set, color, property, material) to make
+    PRM_Name("viewportPreview", "Viewport Preview"), // Show multiproperties stacks as they render, in the viewport
+};
+
+// The folders the parameters are in, and how many parameters each holds (myTemplateList)
+static PRM_Name     foldersName("folders", "Folders");
+static PRM_Default  folders[] = {
+    PRM_Default(3, "Objects"),
+    PRM_Default(4, "Color & Materials"),
+    PRM_Default(1, "Volumes"),
+    PRM_Default(2, "Debug and Timing"),
 };
 
 // SOP parameter defaults
@@ -205,6 +215,7 @@ static PRM_Default  overrideIt(0); // Use a single shader for many textures
 static PRM_Default  convertit(1); // 3mf colors are sRGB and Houdini's Cd is linear, so convert by default
 static PRM_Default  debugit(0); // Turn on during development or major debugging
 static PRM_Default  timeit(0);  // Record how long it takes to read in the model
+static PRM_Default  previewit(1); // Make the viewport show multiproperties stacks as they render
 static PRM_Default  packit(0);  // By default, unpack instances into full copies, as earlier versions did
 static PRM_Default  maxvoxelsn(134);  // about 512 x 512 x 512
 static PRM_Range    maxVoxelsRange(PRM_RANGE_RESTRICTED, 1, PRM_RANGE_UI, 1000);
@@ -217,18 +228,24 @@ static PRM_Default  assetsn(0, SOP_Read3mf::EXTRACTFOLDER_DEFAULT.data());
 // To set help text, though, you need the spareptr to be set to 0 and the the paramgroup set to 1.
 PRM_Template
 SOP_Read3mf::myTemplateList[] = {
-    PRM_Template(PRM_TOGGLE,	1, &names[0], &flipit, 0, 0, 0, 0, 1, "Flip Houdini normals to match 3mf normals."),
-    PRM_Template(PRM_TOGGLE,    1, &names[1], &buildit, 0, 0, 0, 0, 1, "Apply 3mf build instructions and render only what is listed in them."),
-    PRM_Template(PRM_TOGGLE,    1, &names[10], &packit, 0, 0, 0, 0, 1, "Bring in each placed object as a packed primitive, and objects made of components as packed primitives holding packed primitives, so each mesh is stored once. Takes effect the next time Read is pressed."),
-    PRM_Template(PRM_TOGGLE,    1, &names[2], &geo, 0, 0, 0, 0, 1, "Only read in geometry -- no color or texture."),
-    PRM_Template(PRM_TOGGLE,    1, &names[3], &overrideIt, 0, 0, 0, 0, 1, "Use one shader for many textures."),
-    PRM_Template(PRM_TOGGLE,    1, &names[9], &convertit, 0, 0, 0, 0, 1, "Convert the sRGB colors in the 3mf file to Houdini's linear Cd. Takes effect the next time Read is pressed."),
-    PRM_Template(PRM_INT,       1, &names[11], &maxvoxelsn, 0, &maxVoxelsRange, 0, 0, 1, "The most voxels, in millions, that Read3mf makes for one volume: a level set, each of a color's three volumes, or the volume of a property or material. Each million voxels takes about 4 MB per volume, so a color (three volumes) at 134 million takes about 1.6 GB. A level set that needs more stops the read with an error; raise this if your computer has the memory. A color, property or material that needs more is read with larger voxels so it fits, with a warning. 134 (the default) is about 512 x 512 x 512. Takes effect the next time Read is pressed."),
-    PRM_Template(PRM_Type(PRM_TOGGLE) | PRM_TYPE_INVISIBLE,    1, &names[4], &debugit, 0, 0, 0, 0, 1, "Print debug information."),
-    PRM_Template(PRM_TOGGLE,    1, &names[5], &timeit, 0, 0, 0, 0, 1, "Report the time it took to read in the model."),
     PRM_Template(PRM_FILE_E,	1, &names[6], &filen, 0, 0, 0, 0, 1, "Name of the 3mf input file."),
     PRM_Template(PRM_DIRECTORY_E,    1, &names[7], &assetsn, 0, 0, 0, 0, 1, "Folder in which to unpack the 3mf archive."),
     PRM_Template(PRM_CALLBACK,  1, &names[8], 0, 0, 0, &SOP_Read3mf::read, 0, 1, "Read in the 3mf model."),
+    PRM_Template(PRM_SWITCHER,  sizeof(folders) / sizeof(PRM_Default), &foldersName, folders),
+    // Objects
+    PRM_Template(PRM_TOGGLE,    1, &names[1], &buildit, 0, 0, 0, 0, 1, "Apply 3mf build instructions and render only what is listed in them."),
+    PRM_Template(PRM_TOGGLE,    1, &names[10], &packit, 0, 0, 0, 0, 1, "Bring in each placed object as a packed primitive, and objects made of components as packed primitives holding packed primitives, so each mesh is stored once. Takes effect the next time Read is pressed."),
+    PRM_Template(PRM_TOGGLE,	1, &names[0], &flipit, 0, 0, 0, 0, 1, "Flip Houdini normals to match 3mf normals."),
+    // Color & Materials
+    PRM_Template(PRM_TOGGLE,    1, &names[2], &geo, 0, 0, 0, 0, 1, "Only read in geometry -- no color or texture."),
+    PRM_Template(PRM_TOGGLE,    1, &names[9], &convertit, 0, 0, 0, 0, 1, "Convert the sRGB colors in the 3mf file to Houdini's linear Cd. Takes effect the next time Read is pressed."),
+    PRM_Template(PRM_TOGGLE,    1, &names[3], &overrideIt, 0, 0, 0, 0, 1, "Use one shader for many textures."),
+    PRM_Template(PRM_TOGGLE,    1, &names[12], &previewit, 0, 0, 0, 0, 1, "Make the viewport show multiproperties (stacks of layers: a base material, colors and textures) as they render. Houdini's viewport shows only the bottom layer of a stack's shader network, so Read3mf sets the stack's top shader node to show the blend instead: the color attribute Cd for a stack of colors, and for a stack with a texture an image of the whole stack, baked into the Asset Folder (<image>_preview<id>.png). Off: no images are baked, which saves time and space for large textures, and the viewport shows each stack's bottom layer. Renders and Save3mf aren't affected either way. Takes effect the next time Read is pressed."),
+    // Volumes
+    PRM_Template(PRM_INT,       1, &names[11], &maxvoxelsn, 0, &maxVoxelsRange, 0, 0, 1, "The most voxels, in millions, that Read3mf makes for one volume: a level set, each of a color's three volumes, or the volume of a property or material. Each million voxels takes about 4 MB per volume, so a color (three volumes) at 134 million takes about 1.6 GB. A level set that needs more stops the read with an error; raise this if your computer has the memory. A color, property or material that needs more is read with larger voxels so it fits, with a warning. 134 (the default) is about 512 x 512 x 512. Takes effect the next time Read is pressed."),
+    // Debug and Timing
+    PRM_Template(PRM_TOGGLE,    1, &names[5], &timeit, 0, 0, 0, 0, 1, "Report the time it took to read in the model."),
+    PRM_Template(PRM_Type(PRM_TOGGLE) | PRM_TYPE_INVISIBLE,    1, &names[4], &debugit, 0, 0, 0, 0, 1, "Print debug information."),
     PRM_Template(),
 };
 
@@ -1314,6 +1331,7 @@ SOP_Read3mf::clearData() {
     this->layerAttrGdp = nullptr;
     this->layers_h.clear();
     this->layerAttrs.clear();
+    this->previewUV_h.clear();
     this->baseName_h.clear();
     this->baseColor_h.clear();
     this->texture2dgroupDict.clear();
@@ -2296,6 +2314,7 @@ SOP_Read3mf::cookMySop(OP_Context &context) {
     this->flip = this->FLIP(t);
     this->overrideShader = this->OVERRIDE(t);
     this->convertSRGB = this->CONVERTSRGB(t);
+    this->viewportPreview = this->VIEWPORTPREVIEW(t);
     this->build = this->BUILD(t);
     this->packInstances = this->PACKINSTANCES(t);
     this->maxVoxels = this->MAXVOXELS(t);
@@ -2425,6 +2444,7 @@ SOP_Read3mf::read(void *data, int index, fpreal t, const PRM_Template *tplate) {
     me->FILENAME(me->filename, t);
     me->ASSETS(me->assets, t);
     me->convertSRGB = me->CONVERTSRGB(t);
+    me->viewportPreview = me->VIEWPORTPREVIEW(t);
     me->start = generateTimestamp();
     me->t = t;
 
@@ -2482,6 +2502,17 @@ SOP_Read3mf::read(void *data, int index, fpreal t, const PRM_Template *tplate) {
         LOG_DEBUG(true, "Error is " << me->error());
 
         return me->error();
+    }
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(std::filesystem::path(me->assets), ec)
+            && !std::filesystem::is_directory(std::filesystem::path(me->assets), ec)) {
+            std::string msg = "Asset Folder is set to " + me->assets + ", which is a file, not a folder. Set it to a "
+                "folder, such as " + std::string(SOP_Read3mf::EXTRACTFOLDER_DEFAULT) + " (the default).";
+            std::cerr << "Error: " << msg << std::endl;
+            me->addError(SOP_MESSAGE, msg.c_str());
+            return me->error();
+        }
     }
 
     // Each Read unpacks into a fresh folder of its own, <assets>/<node name>/read-<milliseconds>, so we never
@@ -2838,7 +2869,7 @@ SOP_Read3mf::ensureMaterialNetwork() {
         return;
     }
     if ((this->hasTexture || this->hasMulti) && !this->matnetMade) {
-        LOG_DEBUG(this->debug, "We have texture and/or multi-properties, so create the matnet");
+        LOG_DEBUG(this->debug, "We have texture and/or multiproperties, so create the matnet");
         this->matnetSetup();
         this->matnetMade = true;
     }
@@ -4374,6 +4405,7 @@ SOP_Read3mf::bindLayerAttrs(GU_Detail* objGdp) {
         return;
     }
     this->layerAttrs.clear();
+    this->previewUV_h.clear();
     this->layers_h.bind(objGdp->addStringTuple(GA_ATTRIB_PRIMITIVE, "layers", 1));
     this->layerAttrGdp = objGdp;
 }
@@ -4490,7 +4522,7 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
 
     LOG_DEBUG(this->debug, "Entering handleMultiproperties");
 
-    //std::cerr << "Error: We do not yet handle multi-properties." << std::endl;
+    //std::cerr << "Error: We do not yet handle multiproperties." << std::endl;
 
     const char* id_cstr = element->Attribute("id");
     if (id_cstr == nullptr) {
@@ -4936,17 +4968,24 @@ SOP_Read3mf::handleMultiproperties(XMLElement* element) {
     return ErrorCode::SUCCESS;
 }
 
-
 //
-// The viewport preview of a multiproperties group. Without a texture layer, the top node is set to show the
-// triangles' Cd, which holds the blend. With one: Houdini's viewport can't show a layermix
-// network's blend (it shows the bottom layer), but it does show an OpenGL texture (ogl_tex#) set on the network's top
-// node. So the group's top texture layer is composited, in linear light as the 3mf blend is, over the color of the
-// layers beneath it and under the colors of any above it, into an opaque image (<stem>_preview<id>.png, next to the
-// texture), which the top node shows with that layer's uvs (layer<k>_uv). Renders use the network, not this.
+// The viewport preview of a multiproperties group. Houdini's viewport can't show a layermix network's blend (it shows
+// the bottom layer), so the group's top node is set to show something it can:
 //
-// The colors beneath and above the texture are taken from the group's first entry. Where they differ between
-// entries, or a layer beneath is a texture too, the preview is only approximate, and the node says so.
+// - Without a texture layer: the triangles' Cd, which holds the blend (OpenGL parameter ogl_use_geo_color).
+// - With one: an opaque image of the whole stack, baked here (<stem>_preview<id>.png, next to the top texture), shown
+//   as an OpenGL texture (ogl_tex1). The image is in the top texture layer's coordinates. Each other texture layer's
+//   coordinates are fitted to those by one affine map, from the group's entries, and each layer is sampled at its
+//   own coordinates and blended bottom to top in linear light, as the 3mf blend is (the first layer opaque). The
+//   textures are the ones the layers use (layer<k>_texture), which Read3mf has already made into images that just
+//   repeat (mirror, clamp and none tiling done in the image), so they are sampled with wrap. Where the top layer's
+//   coordinates fit in one tile, the image is that tile and the viewport uses the layer's own uvs (layer<k>_uv);
+//   otherwise the image covers their whole range and the viewport uses preview_uv, those uvs rescaled to it (set in
+//   handleTriangle()). Renders use the network, not this.
+//
+// Color layers are taken from the group's first entry. The preview is only approximate, and the node says so,
+// where they differ between entries, where one affine map doesn't fit a texture layer's coordinates, or where the
+// image would need more than PREVIEW_MAX pixels on a side.
 //
 SOP_Read3mf::ErrorCode
 SOP_Read3mf::makeMultiPreview(int id) {
@@ -4954,14 +4993,19 @@ SOP_Read3mf::makeMultiPreview(int id) {
     if (itm == this->multiDict.end()) {
         return ErrorCode::SUCCESS;
     }
-    const MultiData& multi = itm->second;
+    MultiData& multi = itm->second;
+    multi.previewUV = false;
+    if (!this->viewportPreview) {
+        return ErrorCode::SUCCESS;  // the viewport shows the bottom layer
+    }
+    const size_t layerCount = multi.multiTypes.size();
     int top = -1;  // the top texture layer
-    for (size_t i = 0; i < multi.multiTypes.size(); ++i) {
+    for (size_t i = 0; i < layerCount; ++i) {
         if (multi.multiTypes[i] == MultiType::TEXTURE) {
             top = static_cast<int>(i);
         }
     }
-    if (multi.multiPindices.empty() || multi.lastShaderPath.empty()) {
+    if (multi.multiPindices.empty() || multi.lastShaderPath.empty() || multi.multiPids.size() != layerCount) {
         return ErrorCode::SUCCESS;  // nothing to preview
     }
     auto pythonText = [](const std::string& text) {
@@ -4998,117 +5042,316 @@ SOP_Read3mf::makeMultiPreview(int id) {
         return ErrorCode::SUCCESS;
     }
 
-    // An entry's colors beneath the texture, blended (the first layer opaque), and the colors above it, in order.
-    // False if a layer beneath is a texture: then the color beneath is that texture at the entry's coordinate.
-    bool approximate = false;
-    auto colorsOf = [&](const std::vector<int>& pindices, UT_Vector3& beneath, std::vector<PixelColor>& above) {
-        bool exact = true;
-        beneath = UT_Vector3(1.0f, 1.0f, 1.0f);
-        above.clear();
-        for (size_t i = 0; i < multi.multiPids.size(); ++i) {
-            if (static_cast<int>(i) == top) {
-                continue;
-            }
-            const int pid = multi.multiPids[i];
-            const int index = (i < pindices.size()) ? pindices[i] : 0;
-            PixelColor color = DEFAULT_COLOR;
-            if (multi.multiTypes[i] == MultiType::COLOR) {
-                auto itc = this->colorDict.find(pid);
-                if (itc != this->colorDict.end() && index >= 0 && index < static_cast<int>(itc->second.size())) {
-                    color = itc->second[index];
+    // The layers: a color (from the first entry), or a texture with its coordinates, image, and affine map from the
+    // top layer's coordinates (u' = a[0][0] u + a[0][1] v + a[0][2], v' = a[1][0] u + a[1][1] v + a[1][2])
+    struct PreviewLayer {
+        bool texture = false;
+        PixelColor color = DEFAULT_COLOR;
+        const std::vector<UT_Vector2>* coords = nullptr;
+        std::string path;
+        unsigned char* data = nullptr;
+        int width = 0;
+        int height = 0;
+        double a[2][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}};
+    };
+    std::vector<PreviewLayer> layers(layerCount);
+    struct ImagesFreer {  // the loaded images are freed however this returns
+        std::vector<PreviewLayer>& layers;
+        ~ImagesFreer() {
+            for (PreviewLayer& layer : layers) {
+                if (layer.data != nullptr) {
+                    stbi_image_free(layer.data);
                 }
-            } else if (multi.multiTypes[i] == MultiType::BASE) {
-                auto itb = this->basematDict.find(pid);
-                if (itb != this->basematDict.end() && index >= 0 && index < static_cast<int>(itb->second.size())) {
-                    color = itb->second[index];
-                }
-            } else if (multi.multiTypes[i] == MultiType::TEXTURE) {
-                exact = false;
-                auto itt = this->texture2dgroupDict.find(pid);
-                if (itt == this->texture2dgroupDict.end()
-                    || this->colorFromTexture(itt->second, index, color) != ErrorCode::SUCCESS) {
-                    color = DEFAULT_COLOR;
-                }
-            }
-            if (static_cast<int>(i) > top) {
-                above.push_back(color);
-            } else if (i == 0) {
-                beneath = color.rgb;  // the first layer is opaque
-            } else {
-                beneath = color.rgb * color.a + beneath * (1.0f - color.a);
             }
         }
-        return exact;
+    } imagesFreer{layers};
+    bool approximate = false;
+    const size_t entryCount = multi.multiPindices.size();
+    auto indexOf = [&](size_t e, size_t i) {
+        return (i < multi.multiPindices[e].size()) ? multi.multiPindices[e][i] : 0;
     };
-    UT_Vector3 beneath;
-    std::vector<PixelColor> above;
-    if (!colorsOf(multi.multiPindices[0], beneath, above)) {
-        approximate = true;
-    } else {
-        // The same for every entry? (Texture layers beneath would have been found with the first.)
-        UT_Vector3 otherBeneath;
-        std::vector<PixelColor> otherAbove;
-        for (size_t e = 1; e < multi.multiPindices.size() && !approximate; ++e) {
-            colorsOf(multi.multiPindices[e], otherBeneath, otherAbove);
-            if ((top > 0 && (otherBeneath - beneath).length() > 1e-5f)) {
-                approximate = true;
+    for (size_t i = 0; i < layerCount; ++i) {
+        PreviewLayer& layer = layers[i];
+        const int pid = multi.multiPids[i];
+        if (multi.multiTypes[i] == MultiType::TEXTURE) {
+            auto itt = this->texture2dgroupDict.find(pid);
+            if (itt == this->texture2dgroupDict.end() || i >= multi.layerTextures.size()) {
+                return ErrorCode::SUCCESS;  // reported where the triangles are read
             }
-            for (size_t a = 0; a < above.size() && !approximate; ++a) {
-                if ((otherAbove[a].rgb - above[a].rgb).length() > 1e-5f
-                    || std::fabs(otherAbove[a].a - above[a].a) > 1e-5f) {
-                    approximate = true;
-                }
+            layer.texture = true;
+            layer.coords = &itt->second.coords;
+            layer.path = multi.layerTextures[i].toStdString();
+            continue;
+        }
+        const std::vector<PixelColor>* colors = nullptr;
+        if (multi.multiTypes[i] == MultiType::COLOR) {
+            auto itc = this->colorDict.find(pid);
+            colors = (itc != this->colorDict.end()) ? &itc->second : nullptr;
+        } else if (multi.multiTypes[i] == MultiType::BASE) {
+            auto itb = this->basematDict.find(pid);
+            colors = (itb != this->basematDict.end()) ? &itb->second : nullptr;
+        }
+        if (colors == nullptr || colors->empty()) {
+            continue;  // DEFAULT_COLOR
+        }
+        auto colorAt = [&](size_t e) {
+            const int index = indexOf(e, i);
+            return (index >= 0 && index < static_cast<int>(colors->size())) ? (*colors)[index] : DEFAULT_COLOR;
+        };
+        layer.color = colorAt(0);
+        for (size_t e = 1; e < entryCount && !approximate; ++e) {
+            const PixelColor other = colorAt(e);
+            if ((other.rgb - layer.color.rgb).length() > 1e-5f || std::fabs(other.a - layer.color.a) > 1e-5f) {
+                approximate = true;
             }
         }
     }
 
-    // The texture as the layer has it (layer<k>_texture), composited
-    const std::string texturePath = multi.layerTextures[top].toStdString();
-    int width = 0;
-    int height = 0;
-    int channels = 0;
-    unsigned char* data = stbi_load(texturePath.c_str(), &width, &height, &channels, 4);
-    if (data == nullptr) {
-        this->addReadWarning("Couldn't load the texture " + texturePath + " of multiproperties group "
-            + std::to_string(id) + " to make its viewport preview, so the viewport shows only its bottom layer. "
-            "Renders aren't affected.");
-        return ErrorCode::SUCCESS;
+    // The top layer's coordinates at each entry, and their range
+    auto coordAt = [&](const PreviewLayer& layer, size_t e, size_t i, UT_Vector2& uv) {
+        const int index = indexOf(e, i);
+        if (index < 0 || index >= static_cast<int>(layer.coords->size())) {
+            return false;
+        }
+        uv = (*layer.coords)[index];
+        return true;
+    };
+    const PreviewLayer& topLayer = layers[top];
+    double minU = std::numeric_limits<double>::infinity();
+    double minV = minU;
+    double maxU = -minU;
+    double maxV = -minU;
+    for (size_t e = 0; e < entryCount; ++e) {
+        UT_Vector2 uv;
+        if (coordAt(topLayer, e, top, uv)) {
+            minU = std::min(minU, static_cast<double>(uv[0]));
+            maxU = std::max(maxU, static_cast<double>(uv[0]));
+            minV = std::min(minV, static_cast<double>(uv[1]));
+            maxV = std::max(maxV, static_cast<double>(uv[1]));
+        }
     }
-    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-    for (size_t p = 0; p < pixels; ++p) {
-        unsigned char* px = data + p * 4;
-        UT_Vector3 color(px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f);
+    if (!(minU <= maxU) || !(minV <= maxV)) {
+        return ErrorCode::SUCCESS;  // no coordinates to go on
+    }
+
+    // The image covers one tile where the coordinates fit in one, else their range
+    double domainU = std::floor(minU);
+    double domainV = std::floor(minV);
+    double extentU = 1.0;
+    double extentV = 1.0;
+    if (maxU - domainU > 1.0 + 1e-6 || maxV - domainV > 1.0 + 1e-6) {
+        multi.previewUV = true;
+        domainU = minU;
+        domainV = minV;
+        extentU = (maxU - minU > 1e-6) ? maxU - minU : 1.0;
+        extentV = (maxV - minV > 1e-6) ? maxV - minV : 1.0;
+    }
+
+    // Each other texture layer's affine map, fitted by least squares to the entries, and checked against them
+    for (size_t i = 0; i < layerCount; ++i) {
+        PreviewLayer& layer = layers[i];
+        if (!layer.texture || static_cast<int>(i) == top) {
+            continue;
+        }
+        // Normal equations: M = sum of [u v 1]^T [u v 1], r[d] = sum of [u v 1]^T times output coordinate d
+        double m[3][3] = {};
+        double r[2][3] = {};
+        size_t used = 0;
+        for (size_t e = 0; e < entryCount; ++e) {
+            UT_Vector2 from;
+            UT_Vector2 to;
+            if (!coordAt(topLayer, e, top, from) || !coordAt(layer, e, i, to)) {
+                continue;
+            }
+            const double x[3] = {from[0], from[1], 1.0};
+            for (int j = 0; j < 3; ++j) {
+                for (int k = 0; k < 3; ++k) {
+                    m[j][k] += x[j] * x[k];
+                }
+                r[0][j] += x[j] * to[0];
+                r[1][j] += x[j] * to[1];
+            }
+            ++used;
+        }
+        if (used == 0) {
+            approximate = true;
+            continue;
+        }
+        auto det3 = [](const double q[3][3]) {
+            return q[0][0] * (q[1][1] * q[2][2] - q[1][2] * q[2][1])
+                 - q[0][1] * (q[1][0] * q[2][2] - q[1][2] * q[2][0])
+                 + q[0][2] * (q[1][0] * q[2][1] - q[1][1] * q[2][0]);
+        };
+        const double det = det3(m);
+        const double scale = (m[0][0] + m[1][1] + m[2][2]) / 3.0;
+        if (std::fabs(det) > 1e-12 * std::max(1.0, scale * scale * scale)) {
+            for (int d = 0; d < 2; ++d) {
+                for (int j = 0; j < 3; ++j) {  // Cramer's rule: column j replaced by r[d]
+                    double q[3][3];
+                    for (int a = 0; a < 3; ++a) {
+                        for (int b = 0; b < 3; ++b) {
+                            q[a][b] = (b == j) ? r[d][a] : m[a][b];
+                        }
+                    }
+                    layer.a[d][j] = det3(q) / det;
+                }
+            }
+        } else {
+            // Too few distinct coordinates for a full fit: the same coordinates, shifted
+            layer.a[0][0] = 1.0;
+            layer.a[0][1] = 0.0;
+            layer.a[1][0] = 0.0;
+            layer.a[1][1] = 1.0;
+            layer.a[0][2] = (r[0][2] - m[0][2]) / static_cast<double>(used);
+            layer.a[1][2] = (r[1][2] - m[1][2]) / static_cast<double>(used);
+        }
+    }
+
+    // Load the images. A layer's map must fit to within half a pixel of its image.
+    for (size_t i = 0; i < layerCount; ++i) {
+        PreviewLayer& layer = layers[i];
+        if (!layer.texture) {
+            continue;
+        }
+        int channels = 0;
+        layer.data = stbi_load(layer.path.c_str(), &layer.width, &layer.height, &channels, 4);
+        if (layer.data == nullptr || layer.width <= 0 || layer.height <= 0) {
+            this->addReadWarning("Couldn't load the texture " + layer.path + " of multiproperties group "
+                + std::to_string(id) + " to make its viewport preview, so the viewport shows only its bottom layer. "
+                "Renders aren't affected.");
+            return ErrorCode::SUCCESS;
+        }
+        if (static_cast<int>(i) == top) {
+            continue;
+        }
+        for (size_t e = 0; e < entryCount && !approximate; ++e) {
+            UT_Vector2 from;
+            UT_Vector2 to;
+            if (!coordAt(topLayer, e, top, from) || !coordAt(layer, e, i, to)) {
+                continue;
+            }
+            const double u = layer.a[0][0] * from[0] + layer.a[0][1] * from[1] + layer.a[0][2];
+            const double v = layer.a[1][0] * from[0] + layer.a[1][1] * from[1] + layer.a[1][2];
+            if (std::fabs(u - to[0]) * layer.width > 0.5 || std::fabs(v - to[1]) * layer.height > 0.5) {
+                approximate = true;
+            }
+        }
+    }
+
+    // The image's size: enough pixels that no texture loses detail across the area it covers
+    double needW = 1.0;
+    double needH = 1.0;
+    for (const PreviewLayer& layer : layers) {
+        if (!layer.texture) {
+            continue;
+        }
+        // The extent, in this layer's coordinates, of the image's area: its corners mapped
+        double lowU = std::numeric_limits<double>::infinity();
+        double lowV = lowU;
+        double highU = -lowU;
+        double highV = -lowU;
+        for (int corner = 0; corner < 4; ++corner) {
+            const double u = domainU + ((corner & 1) ? extentU : 0.0);
+            const double v = domainV + ((corner & 2) ? extentV : 0.0);
+            const double mu = layer.a[0][0] * u + layer.a[0][1] * v + layer.a[0][2];
+            const double mv = layer.a[1][0] * u + layer.a[1][1] * v + layer.a[1][2];
+            lowU = std::min(lowU, mu);
+            highU = std::max(highU, mu);
+            lowV = std::min(lowV, mv);
+            highV = std::max(highV, mv);
+        }
+        needW = std::max(needW, (highU - lowU) * layer.width);
+        needH = std::max(needH, (highV - lowV) * layer.height);
+    }
+    if (needW > PREVIEW_MAX + 0.5 || needH > PREVIEW_MAX + 0.5) {
+        approximate = true;
+    }
+    const int width = static_cast<int>(std::ceil(std::min(needW, static_cast<double>(PREVIEW_MAX)) - 1e-6));
+    const int height = static_cast<int>(std::ceil(std::min(needH, static_cast<double>(PREVIEW_MAX)) - 1e-6));
+
+    // A texture's color at (u, v): bilinear, repeating, with v = 0 at the bottom of the image (stb_image's row 0 is
+    // the top). RGB linear if convertSRGB, alpha as it is.
+    auto sample = [&](const PreviewLayer& layer, double u, double v, UT_Vector3& rgb, float& alpha) {
+        const double x = u * layer.width - 0.5;
+        const double y = (1.0 - v) * layer.height - 0.5;
+        const double fx = std::floor(x);
+        const double fy = std::floor(y);
+        const float tx = static_cast<float>(x - fx);
+        const float ty = static_cast<float>(y - fy);
+        auto wrap = [](long long n, int size) {
+            const long long m = n % size;
+            return static_cast<int>(m < 0 ? m + size : m);
+        };
+        const int x0 = wrap(static_cast<long long>(fx), layer.width);
+        const int x1 = wrap(static_cast<long long>(fx) + 1, layer.width);
+        const int y0 = wrap(static_cast<long long>(fy), layer.height);
+        const int y1 = wrap(static_cast<long long>(fy) + 1, layer.height);
+        float value[4];
+        for (int c = 0; c < 4; ++c) {
+            auto px = [&](int px_x, int px_y) {
+                return layer.data[(static_cast<size_t>(px_y) * layer.width + px_x) * 4 + c] / 255.0f;
+            };
+            const float top_ = px(x0, y0) * (1.0f - tx) + px(x1, y0) * tx;
+            const float bottom = px(x0, y1) * (1.0f - tx) + px(x1, y1) * tx;
+            value[c] = top_ * (1.0f - ty) + bottom * ty;
+        }
+        rgb = UT_Vector3(value[0], value[1], value[2]);
         if (this->convertSRGB) {
-            color = UT_Vector3(srgbToLinear(color[0]), srgbToLinear(color[1]), srgbToLinear(color[2]));
+            rgb = UT_Vector3(srgbToLinear(rgb[0]), srgbToLinear(rgb[1]), srgbToLinear(rgb[2]));
         }
-        const float alpha = (top == 0) ? 1.0f : px[3] / 255.0f;  // a first layer is opaque
-        UT_Vector3 result = color * alpha + beneath * (1.0f - alpha);
-        for (const PixelColor& over : above) {
-            result = over.rgb * over.a + result * (1.0f - over.a);
+        alpha = value[3];
+    };
+
+    // Bake: row 0 is the top of the image, the high end of v
+    std::vector<unsigned char> image(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+    for (int row = 0; row < height; ++row) {
+        const double v = domainV + extentV * (1.0 - (row + 0.5) / height);
+        for (int col = 0; col < width; ++col) {
+            const double u = domainU + extentU * ((col + 0.5) / width);
+            UT_Vector3 result(1.0f, 1.0f, 1.0f);
+            for (size_t i = 0; i < layerCount; ++i) {
+                const PreviewLayer& layer = layers[i];
+                UT_Vector3 rgb = layer.color.rgb;
+                float alpha = layer.color.a;
+                if (layer.texture) {
+                    const double lu = layer.a[0][0] * u + layer.a[0][1] * v + layer.a[0][2];
+                    const double lv = layer.a[1][0] * u + layer.a[1][1] * v + layer.a[1][2];
+                    sample(layer, lu, lv, rgb, alpha);
+                }
+                if (i == 0) {
+                    result = rgb;  // the first layer is opaque
+                } else {
+                    result = rgb * alpha + result * (1.0f - alpha);
+                }
+            }
+            unsigned char* px = image.data() + (static_cast<size_t>(row) * width + col) * 4;
+            for (int c = 0; c < 3; ++c) {
+                const float value = this->convertSRGB ? linearToSRGB(result[c]) : SYSclamp(result[c], 0.0f, 1.0f);
+                px[c] = static_cast<unsigned char>(value * 255.0f + 0.5f);
+            }
+            px[3] = 255;
         }
-        for (int c = 0; c < 3; ++c) {
-            float v = this->convertSRGB ? linearToSRGB(result[c]) : SYSclamp(result[c], 0.0f, 1.0f);
-            px[c] = static_cast<unsigned char>(v * 255.0f + 0.5f);
-        }
-        px[3] = 255;
     }
     std::string dir;
     std::string stem;
     std::string suffix;
-    getFileInfo(texturePath, dir, stem, suffix);
+    getFileInfo(topLayer.path, dir, stem, suffix);
     std::string previewPath;
-    const bool written = writeNewTexture(dir, stem, ".png", "_preview" + std::to_string(id), width, height, 4, data,
-                                         width * 4, previewPath, this->debug);
-    stbi_image_free(data);
-    if (!written) {
+    if (!writeNewTexture(dir, stem, ".png", "_preview" + std::to_string(id), width, height, 4, image.data(),
+                         width * 4, previewPath, this->debug)) {
+        multi.previewUV = false;
         this->addReadWarning("Couldn't write the viewport preview of multiproperties group " + std::to_string(id)
             + ", so the viewport shows only its bottom layer. Renders aren't affected.");
         return ErrorCode::SUCCESS;
     }
+    multi.previewLayer = top - multi.baseLayers;
+    multi.previewMin = UT_Vector2(static_cast<float>(domainU), static_cast<float>(domainV));
+    multi.previewExtent = UT_Vector2(static_cast<float>(extentU), static_cast<float>(extentV));
 
-    // The top node shows it, with the texture layer's uvs: OpenGL texture parameters (Houdini's ogl_ rendering
-    // properties), added as spare parameters
-    const std::string uvName = "layer" + std::to_string(top - multi.baseLayers) + "_uv";
+    // The top node shows it: OpenGL texture parameters (Houdini's ogl_ rendering properties), added as spare
+    // parameters
+    const std::string uvName = multi.previewUV ? std::string("preview_uv")
+                                               : "layer" + std::to_string(multi.previewLayer) + "_uv";
     std::string script;
     script += "import hou\n";
     script += "n = hou.node(" + pythonText(multi.lastShaderPath) + ")\n";
@@ -5131,12 +5374,14 @@ SOP_Read3mf::makeMultiPreview(int id) {
         PY_InterpreterAutoLock pyLock;
         PYrunPythonStatements(script.c_str());
     }
-    LOG_DEBUG(this->debug, "Viewport preview of group " << id << ": " << previewPath);
+    LOG_DEBUG(this->debug, "Viewport preview of group " << id << ": " << previewPath << " (" << width << " x "
+        << height << ", uv set " << uvName << ")");
 
     if (approximate) {
-        this->addReadWarning("The viewport shows multiproperties group " + std::to_string(id) + " approximately: the "
-            "colors beneath or above its texture vary across its triangles, or a layer beneath is a texture too, and the "
-            "preview uses one set. Render (the Render View, for example) for the exact look.");
+        this->addReadWarning("The viewport shows multiproperties group " + std::to_string(id) + " approximately: its "
+            "colors vary across its triangles, its textures' coordinates don't line up with one another, or its "
+            "preview would need more than " + std::to_string(PREVIEW_MAX) + " pixels on a side. Render (the Render "
+            "View, for example) for the exact look.");
     }
     return ErrorCode::SUCCESS;
 }
@@ -5281,21 +5526,21 @@ SOP_Read3mf::colorFromMulti(const MultiData &multiData, int pindex, PixelColor &
         if (multiTypes[i] == MultiType::COLOR) {
             auto itc = colorDict.find(pid);
             if (itc == colorDict.end() || index < 0 || index >= static_cast<int>(itc->second.size())) {
-                std::cerr << "Error: Invalid colorgroup id or index in multi-property layer." << std::endl;
+                std::cerr << "Error: Invalid colorgroup id or index in multiproperties layer." << std::endl;
                 return ErrorCode::OTHER;
             }
             colorsToBlend.push_back(itc->second[index]);
         } else if (multiTypes[i] == MultiType::BASE) {
             auto itb = basematDict.find(pid);
             if (itb == basematDict.end() || index < 0 || index >= static_cast<int>(itb->second.size())) {
-                std::cerr << "Error: Invalid basemat id or index in multi-property layer." << std::endl;
+                std::cerr << "Error: Invalid basemat id or index in multiproperties layer." << std::endl;
                 return ErrorCode::OTHER;
             }
             colorsToBlend.push_back(itb->second[index]);
         } else if (multiTypes[i] == MultiType::TEXTURE) {
             auto itt = texture2dgroupDict.find(pid);
             if (itt == texture2dgroupDict.end()) {
-                std::cerr << "Error: Invalid texture group id in multi-property layer." << std::endl;
+                std::cerr << "Error: Invalid texture group id in multiproperties layer." << std::endl;
                 return ErrorCode::OTHER;
             }
             PixelColor color;
@@ -6392,6 +6637,28 @@ SOP_Read3mf::handleTriangle(XMLElement* element, int& numTriangles, const int ob
                 return ErrorCode::OTHER;
             }
         }
+        // preview_uv: where the viewport preview's image covers more than one tile of the top texture layer's
+        // coordinates (makeMultiPreview()), those coordinates rescaled to it. Preview data, like Cd.
+        if (multiData->previewUV) {
+            LayerAttrs* topAttrs = this->layerAttrsFor(multiData->previewLayer, MultiType::TEXTURE);
+            if (!this->previewUV_h.isValid()) {
+                GA_Attribute* previewUV = objGdp->addFloatTuple(GA_ATTRIB_VERTEX, "preview_uv", 2, GA_Defaults(0.0));
+                if (previewUV != nullptr) {
+                    previewUV->setTypeInfo(GA_TYPE_TEXTURE_COORD);
+                    this->previewUV_h.bind(previewUV);
+                }
+            }
+            if (topAttrs != nullptr && topAttrs->uv_h.isValid() && this->previewUV_h.isValid()) {
+                for (GA_Size j = 0; j < poly->getVertexCount(); ++j) {
+                    const GA_Offset vtxOff = poly->getVertexOffset(j);
+                    const UT_Vector2 uv = topAttrs->uv_h.get(vtxOff);
+                    this->previewUV_h.set(vtxOff, UT_Vector2(
+                        (uv[0] - multiData->previewMin[0]) / multiData->previewExtent[0],
+                        (uv[1] - multiData->previewMin[1]) / multiData->previewExtent[1]));
+                }
+            }
+        }
+
         // Cd: the layers blended, as the shaders show them, at each corner, so the triangle's color is in Cd as it
         // is for a plain colorgroup, and Save3mf writes it back. (Over a base material, a fully opaque color is
         // that color.) Not where a layer is a texture: one color per corner would lose its detail, and the texture
@@ -6582,6 +6849,24 @@ SOP_Read3mf::handleImage3D(XMLElement* element) {
             + " sheets, but lists " + std::to_string(data.paths.size()) + " images.");
         return ErrorCode::BAD_3MF;
     }
+    // The images' own size goes. A stack whose rowcount and columncount don't match its images (some files have
+    // them swapped) is read as the images are, as other readers such as Gladius do, with a warning. Every image is
+    // checked against it when it's loaded (loadImageChannels()).
+    {
+        int width = 0;
+        int height = 0;
+        int channels = 0;
+        const std::string first = this->extractFolder + data.paths[0];
+        if (stbi_info(first.c_str(), &width, &height, &channels) && width > 0 && height > 0
+            && (width != data.columns || height != data.rows)) {
+            this->addReadWarning("The image stack of image3d " + std::to_string(id) + " says its images are "
+                + std::to_string(data.columns) + " columns by " + std::to_string(data.rows) + " rows, but they're "
+                + std::to_string(width) + " by " + std::to_string(height) + ", so the file is invalid. Read3mf "
+                "reads them as they are, as other programs do.");
+            data.columns = width;
+            data.rows = height;
+        }
+    }
     this->image3dDict[id] = data;
     LOG_DEBUG(this->debug, "Image3d " << id << ": " << data.columns << " x " << data.rows << " x " << data.sheets);
     return ErrorCode::SUCCESS;
@@ -6758,6 +7043,48 @@ struct VolumeGridSpec {
                            origin[2] + (k + 0.5) * size[2]);
     }
 };
+
+
+//
+// Put a volume's voxels on the file's own where possible: when the image stack isn't rotated relative to the object,
+// widen the box to the stack's voxel boundaries and use the stack's voxel size on each axis (which can differ from
+// axis to axis), so the voxel centers fall on the file's and a file from Save3mf comes back unchanged. Otherwise
+// gridBox and axisVoxels are left as they are: the box, filled with the smallest voxel, and the values interpolated.
+//
+static void
+fileGrid(const StackSampler& sampler, const UT_BoundingBox& box, UT_BoundingBox& gridBox, double axisVoxels[3]) {
+    {
+        const UT_Matrix4D &m = sampler.toUVW; // row vectors: uvw[a] = sum over r of p[r] * m(r, a), plus m(3, a)
+        bool aligned = true;
+        for (int r = 0; r < 3; ++r) {
+            for (int a = 0; a < 3; ++a) {
+                if (r != a && std::abs(m(r, a)) > 1e-9 * (std::abs(m(r, r)) + std::abs(m(a, a)))) {
+                    aligned = false;
+                }
+            }
+        }
+        for (int a = 0; a < 3 && aligned; ++a) {
+            aligned = std::abs(m(a, a)) > 0.0;
+        }
+        if (aligned) {
+            const double bmin[3] = {box.xmin(), box.ymin(), box.zmin()};
+            const double bmax[3] = {box.xmax(), box.ymax(), box.zmax()};
+            double lo[3];
+            double hi[3];
+            for (int a = 0; a < 3; ++a) {
+                const double step = 1.0 / (sampler.count[a] * std::abs(m(a, a)));  // voxel size along this axis
+                const double zero = -m(3, a) / m(a, a);                             // where uvw is 0: a voxel boundary
+                lo[a] = zero + std::floor((bmin[a] - zero) / step + 1e-4) * step;
+                hi[a] = zero + std::ceil((bmax[a] - zero) / step - 1e-4) * step;
+                if (hi[a] <= lo[a]) {
+                    hi[a] = lo[a] + step;
+                }
+                axisVoxels[a] = step;
+            }
+            gridBox.setBounds(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+        }
+    }
+}
 
 
 //
@@ -7084,43 +7411,10 @@ SOP_Read3mf::addFieldVolumes(const int objID, const VolumeFieldRef& field, const
         this->readError(what + " has a transform that flattens it.");
         return ErrorCode::BAD_3MF;
     }
-    // Put the voxels on the file's own where possible: when the image stack isn't rotated relative to the object,
-    // widen the box to the stack's voxel boundaries and use the stack's voxel size on each axis, so the voxel
-    // centers fall on the file's and a file from Save3mf comes back unchanged, as level sets do. (Otherwise the box
-    // is filled with the smallest voxel, and the values are interpolated.)
+    // The voxels: the file's own where the image stack isn't rotated relative to the object (fileGrid())
     UT_BoundingBox gridBox = box;
     double axisVoxels[3] = {voxel, voxel, voxel};
-    {
-        const UT_Matrix4D &m = sampler.toUVW; // row vectors: uvw[a] = sum over r of p[r] * m(r, a), plus m(3, a)
-        bool aligned = true;
-        for (int r = 0; r < 3; ++r) {
-            for (int a = 0; a < 3; ++a) {
-                if (r != a && std::abs(m(r, a)) > 1e-9 * (std::abs(m(r, r)) + std::abs(m(a, a)))) {
-                    aligned = false;
-                }
-            }
-        }
-        for (int a = 0; a < 3 && aligned; ++a) {
-            aligned = std::abs(m(a, a)) > 0.0;
-        }
-        if (aligned) {
-            const double bmin[3] = {box.xmin(), box.ymin(), box.zmin()};
-            const double bmax[3] = {box.xmax(), box.ymax(), box.zmax()};
-            double lo[3];
-            double hi[3];
-            for (int a = 0; a < 3; ++a) {
-                const double step = 1.0 / (sampler.count[a] * std::abs(m(a, a)));  // voxel size along this axis
-                const double zero = -m(3, a) / m(a, a);                             // where uvw is 0: a voxel boundary
-                lo[a] = zero + std::floor((bmin[a] - zero) / step + 1e-4) * step;
-                hi[a] = zero + std::ceil((bmax[a] - zero) / step - 1e-4) * step;
-                if (hi[a] <= lo[a]) {
-                    hi[a] = lo[a] + step;
-                }
-                axisVoxels[a] = step;
-            }
-            gridBox.setBounds(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
-        }
-    }
+    fileGrid(sampler, box, gridBox, axisVoxels);
     const double limit = this->maxVoxels * 1e6;
     VolumeGridSpec spec(gridBox, axisVoxels);
     if (spec.total() > limit) {
@@ -7278,9 +7572,9 @@ SOP_Read3mf::addVolumeData(const int objID, const int volumeDataId, const UT_Bou
 //
 // The level set's shape is where its function is below zero, inside the mesh meshid. The function is sampled as
 // the extension describes (StackSampler) at the centers of a grid of voxels covering the mesh's bounding box plus
-// one voxel all round (VolumeGridSpec). The voxels are as small as the image stack's smallest voxel, in object
-// coordinates; for a file from Save3mf they fall exactly on the stack's own voxels, so the values come back as they
-// were. Each voxel holds the larger of the function's value and the signed distance to the bounding box, which
+// one voxel all round (VolumeGridSpec). Where the image stack isn't rotated relative to the object, the voxels are
+// the stack's own (fileGrid()), which can be longer on one axis than another, so a file from Save3mf comes back as
+// it was; otherwise they're as small as the stack's smallest voxel, in object coordinates. Each voxel holds the larger of the function's value and the signed distance to the bounding box, which
 // clips the shape to the box and closes it there. Values are negative inside, as in VDB and IsoOffset signed
 // distances.
 //
@@ -7365,7 +7659,11 @@ SOP_Read3mf::handleLevelSet(XMLElement* element, const int objID) {
         this->readError(what + " has a transform that flattens it.");
         return ErrorCode::BAD_3MF;
     }
-    const VolumeGridSpec spec(bbox, voxel);
+    // The voxels: the file's own where the image stack isn't rotated relative to the object (fileGrid())
+    UT_BoundingBox gridBox = bbox;
+    double axisVoxels[3] = {voxel, voxel, voxel};
+    fileGrid(sampler, bbox, gridBox, axisVoxels);
+    const VolumeGridSpec spec(gridBox, axisVoxels);
     if (spec.total() > this->maxVoxels * 1e6) {
         this->readError(what + " would need " + std::to_string(spec.n[0]) + " x " + std::to_string(spec.n[1]) + " x "
             + std::to_string(spec.n[2]) + " voxels (" + numberText(spec.total() / 1e6) + " million), more than "
